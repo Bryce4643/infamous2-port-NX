@@ -27,6 +27,7 @@
 #include "spu_dma.h"
 #include "spu_jobrec.h"
 #include "spurs_native.h"        /* PS3_SPURS_NATIVE_JOBS probe: libs/spurs/spurs_native.c */
+#include "spurs_pm_native.h"     /* PS3_SPURS_NATIVE_PM: the policy module's job-to-job window, natively (spurs_pm_native.c) */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FT_SPU_JOB: one span per job call (stats mode) */
 #include "../platform/win32_compat.h"
 #include <stdarg.h>
@@ -203,7 +204,8 @@ __attribute__((constructor)) static void jr_init(void)
     e = getenv("PS3_JOBREC_SKIPMOD");
     jr_parse_ids(e ? e : "219,226", s_want, 0);
     /* PS3_SPURS_NATIVE_JOBS: the job-window probe of libs/spurs/spurs_native.c (does not enable the per-operation hooks) */
-    g_spu_spursnat = spurs_native_mode() ? 1 : 0;
+    /* bit 2 (value 4) is PS3_SPURS_NATIVE_PM (spurs_pm_native.c sets it from its own constructor, in either order) */
+    g_spu_spursnat = (g_spu_spursnat & 4) | (spurs_native_mode() ? 1 : 0);
     if (!(mode & SPU_JOBREC_REPLAY)) jr_pm_init(&mode);   /* PS3_POLICYREC: the policy module's windows between jobs */
     if (mode & SPU_JOBREC_RECORD)
         fprintf(stderr, "[jobrec] RECORD to %s: max %ld per module, every %ld, after %.1f s, gap %llu ms, ret 0x%X\n",
@@ -531,15 +533,24 @@ static void jr_call_job(spu_context* ctx, uint32_t ret)
 int spu_jobrec_job_call(spu_context* ctx)
 {
     const int mode = g_spu_jobrec_mode;
-    const int nat = g_spu_spursnat;
+    const int nat = g_spu_spursnat & 3;            /* the PS3_SPURS_NATIVE_JOBS probe */
+    const int pmn = (g_spu_spursnat & 4) != 0;     /* PS3_SPURS_NATIVE_PM */
     if (__builtin_expect(mode & SPU_JOBREC_REPLAY, 0)) { jr_pm_replay_job(ctx); return 0; }   /* the end of a replayed policy-module window */
-    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS | SPU_JOBREC_POLICY)) && !nat) return 0;
+    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS | SPU_JOBREC_POLICY)) && !nat && !pmn) return 0;
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
     if ((ctx->gpr[0]._u32[0] & SPU_LS_MASK) != s_ret_pc || ctx->resident_ovl < 200 ||
         ctx->resident_ovl >= JR_MAX_OVL || pc < 0x4000u)
         return 0;
     /* an iret dispatch (irq_saved until its restore) is never a job call */
     if (ctx->irq_saved || ctx->ls != ctx->ls_store || ctx->tramp_fn) return 0;
+    if (pmn && !mode && !nat) {   /* PS3_SPURS_NATIVE_PM alone: no recorder state, just the job and then the native window loop */
+        if (!spurs_pm_native_enter()) return 0;   /* inside this wrapper's own job call, or the driver's: the dispatch goes on to the job */
+        const int32_t img = ctx->image_id;
+        jr_call_job(ctx, s_ret_pc);
+        spurs_pm_native_after_job(ctx, img);
+        spurs_pm_native_leave();
+        return 1;
+    }
     jr_tls* t = jr_tls_get();
     if (t->pm) jr_pm_close(t, ctx);   /* the policy-module window that ran since the last job ends at this job call */
     if (t->active) {
@@ -598,6 +609,7 @@ int spu_jobrec_job_call(spu_context* ctx)
 
 void spu_jobrec_unwound(spu_context* ctx)
 {
+    spurs_pm_native_leave();   /* a halt / restart unwound the native driver's host frames */
     jr_tls* t = t_jr;
     if (t && t->pm && t->ctx == ctx) jr_pm_unwound(t);   /* a policy-module window cut short */
     if (t && t->active && t->ctx == ctx) {
@@ -953,6 +965,7 @@ static uint64_t jr_fnv(uint64_t h, const void* p, size_t n)
 }
 
 extern SPU_THREAD_LOCAL unsigned g_spu_native_ran;   /* spu_channels.c: calls a native rewrite took */
+extern SPU_THREAD_LOCAL unsigned g_spu_pmnat_ran;    /* spurs_pm_native.c: windows the native policy module took (this thread) */
 
 /* The end-of-job context fields that must match. */
 typedef struct { const char* name; size_t off, size; uint32_t mask; int dispatch; } jr_field;
@@ -1216,6 +1229,11 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
         const uint8_t* b = (const uint8_t*)f->st1 + d->off;
         size_t sz = d->size;
         if (d->off == offsetof(jr_state, mfc)) sz = f->st1->mfc_bytes;
+        /* host_depth of a policy-module window is the host stack the lifted caller frames (0x2C00 -> 0x3148 -> the job call) build, which
+         * a window replay (it enters at 0x3218 with no caller frame, and returns by an indirect branch) does not have: run 99 windows
+         * recorded at depth 4 end at depth 2 in the replay, the synthetic ones (recorded from a harness-called job) 4 -> 5 both ways. Not a
+         * guest-visible value; every operation, register, the local store and the other fields are compared. */
+        if (f->h->reserved[0] == 1u && d->off == offsetof(jr_state, host_depth)) continue;
         if (d->mask && sz == 4) {
             uint32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4);
             if ((x ^ y) & d->mask) {
@@ -1234,8 +1252,11 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
      * ABI-visible ones are compared -- the link, the stack pointer, r3, r80..r127. The
      * job's outputs (DMA, channels, atomics) and the local store are compared in full. */
     const int abi_only = g_spu_native_ran != 0;
+    /* A window the native policy module took leaves r11..r79 as it likes: the job it calls gets r3..r10 (and r0, r1, r80..r127);
+     * what the lifted code leaves there is the dead temporaries of the blocks the native does not run. */
+    const int pm_nat = g_spu_pmnat_ran != 0;
     for (int r = 0; r < 128; r++)
-        if (!(abi_only && (r == 2 || (r >= 4 && r < 80))) && memcmp(&ctx->gpr[r], &f->gpr1[r], 16)) {
+        if (!(abi_only && (r == 2 || (r >= 4 && r < 80))) && !(pm_nat && r >= 11 && r <= 79) && memcmp(&ctx->gpr[r], &f->gpr1[r], 16)) {
             int nr = 0; for (int q = 0; q < 128; q++) nr += memcmp(&ctx->gpr[q], &f->gpr1[q], 16) != 0;
             snprintf(why, wn, "end register r%d = %08X %08X %08X %08X, recording %08X %08X %08X %08X (%d registers differ)",
                      r, ctx->gpr[r]._u32[0], ctx->gpr[r]._u32[1], ctx->gpr[r]._u32[2], ctx->gpr[r]._u32[3],
@@ -1278,9 +1299,9 @@ static void jr_replay_entry(spu_context* ctx)
         if ((ctx->pc & SPU_LS_MASK) != t->f->h->ret_pc || ctx->status != SPU_STATUS_RUNNING) return;
     } else {
         /* the PS3_SPURS_NATIVE_JOBS probe sees a replayed job window as it sees a live one */
-        if (g_spu_spursnat) spurs_native_note_job_begin(ctx, t->f->h->ovl, ctx->ls, jr_ns(jr_qpc()));
+        if (g_spu_spursnat & 3) spurs_native_note_job_begin(ctx, t->f->h->ovl, ctx->ls, jr_ns(jr_qpc()));
         jr_call_job(ctx, t->f->h->ret_pc);
-        if (g_spu_spursnat) spurs_native_note_job_end(ctx, t->f->h->ovl, jr_ns(jr_qpc()));
+        if (g_spu_spursnat & 3) spurs_native_note_job_end(ctx, t->f->h->ovl, jr_ns(jr_qpc()));
     }
     t->done = 1;
 }
@@ -1306,7 +1327,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     t->pm = 0; t->pm_replay = f->h->reserved[0] == 1u; t->pm_done = 0; t->pm_pass = 0; t->pm_why[0] = 0;
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = ctx; slot->t0_ms = jr_ms_now(); ReleaseSRWLockExclusive(&slot->lock);
     const uint64_t q0 = jr_qpc();
-    g_spu_native_ran = 0; t_dead_n = 0; t_primed_n = 0; t->guest_locked = 0; t->native_ran = 0; t->prime_ticks = 0; t->nat_atom = 0;
+    g_spu_native_ran = 0; g_spu_pmnat_ran = 0; t_dead_n = 0; t_primed_n = 0; t->guest_locked = 0; t->native_ran = 0; t->prime_ticks = 0; t->nat_atom = 0;
     const int halted = spu_run_with_halt(jr_replay_entry, ctx);
     if (g_spu_native_ran) __atomic_add_fetch(&s_native_jobs, 1, __ATOMIC_RELAXED);
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = NULL; ReleaseSRWLockExclusive(&slot->lock);

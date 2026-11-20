@@ -27,6 +27,11 @@
  * r9 = flag bytes (null = none), r10 = t, r11 = joints. The float is blended linearly; where the joint's flag byte
  * has bit 0 set the result is clamped to 0..1. It spills no register and changes none a caller keeps.
  *
+ * Three more (hz-0.134): 0x13FC0 copies N quadwords (the pose copy), 0x1A570 unpacks 48-bit "smallest three" quaternions with
+ * 15-bit components, and 0x179C0 is the hierarchy pass that turns the local joints of one skeleton level into world joints (it
+ * replaces the job's software pipeline 0x17F1C / 0x17DB8 and its one-group loop 0x18320 with the same statements on NEON registers,
+ * four joints a group); each has its own model below. 0x179C0 alone was 1.8% of the village's busy worker samples lifted.
+ *
  * What it replaces. The hooks are at the functions' entries (natives-switch.txt). A call the model takes does what
  * the lifted function does: the local store (the destination, the weight bytes, and for 0x16320 the 30 quadwords
  * it spills r80..r109 into below the stack pointer, which the lifted code restores unchanged), and the registers
@@ -62,6 +67,8 @@
  * to the rest of the job) the model runs on a copy of the store and of all 128 registers, the loop's lifted
  * statements (loop5814_pass) run on the real context, and the stores and every register are compared. The check
  * run's copy of the store is one buffer a thread, kept for the thread's life (freed when the thread ends).
+ * PS3_NATIVE_J218_FN=<hex mask> chooses the functions (bit 0 0x16320, 1 0x17280, 2 0x1C510, 3 0x17780, 4 0x18B80, 5 the loop 0x5814, 6 0x13FC0,
+ * 7 0x1A570, 8 0x179C0; default 1FF all): a function off its bit runs lifted (an on-device A/B of one model needs no rebuild).
  * PS3_SPU_NATIVE=0 turns every native rewrite off. The stats line (every 16384 calls) counts, per function, the
  * calls the model took and declined, the groups by form and, in the check run, the calls compared and the ones
  * that differ. */
@@ -77,6 +84,9 @@
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 void (*spu_lookup(uint32_t addr, int image_id))(spu_context*);
 
+#ifndef J218_FN_ATTR
+#define J218_FN_ATTR                /* (an analysis build compiles the models as functions of their own: -DJ218_FN_ATTR='__attribute__((noinline))') */
+#endif
 #define J218_IMAGE 218          /* jobmod_ab654d30fd90_efe70 */
 
 /* ---------------------------------------------------------------------------------- quads */
@@ -605,14 +615,18 @@ static const uint32_t k_loop_pat[3][4] = {      /* r17, r19, r20 as the job hold
 
 /* ---------------------------------------------------------------------------------- the calls */
 enum { DECL_NONE = 0, DECL_ARGS, DECL_OVERLAP, DECL_FPCR, DECL_SHORT, DECL_N };   /* short: a loop of one pass */
-enum { FN_BLEND = 0, FN_CHAN, FN_Q3, FN_XFORM, FN_MATMUL, FN_LOOP, FN_N };
+enum { FN_BLEND = 0, FN_CHAN, FN_Q3, FN_XFORM, FN_MATMUL, FN_LOOP, FN_COPY, FN_Q15, FN_HIER, FN_N };
 typedef struct {
-    unsigned long long calls, native, declined[DECL_N], groups, spec, exact, cmp, bad, regbad;
+    unsigned long long calls, native, declined[DECL_N], groups, spec, exact, cmp, bad, regbad, map;
 } Stat;                                                    /* groups: all; on the spec form; redone exact */
 static Stat s_st[FN_N];
-static const struct { const char* name; uint32_t addr; int ret; } k_fn[FN_N] = {   /* ret: returns a value in r3 */
-    { "blend", 0x16320u, 0 }, { "channel", 0x17280u, 0 }, { "quat3", 0x1C510u, 0 }, { "xform", 0x17780u, 0 },
-    { "matmul", 0x18B80u, 0 }, { "xloop", 0x5814u, 0 } };
+/* ret: returns a value in r3. xr: registers r2..r79 of the volatile set that a caller can still read after the call (the
+ * static liveness over every call site of the job found none for the others) and that the native therefore sets as the
+ * lifted function does: the check run compares them (copy: r13..r16, the shift count and the copies of its arguments). */
+static const struct { const char* name; uint32_t addr; int ret; uint8_t xr[4]; } k_fn[FN_N] = {
+    { "blend", 0x16320u, 0, {0} }, { "channel", 0x17280u, 0, {0} }, { "quat3", 0x1C510u, 0, {0} }, { "xform", 0x17780u, 0, {0} },
+    { "matmul", 0x18B80u, 0, {0} }, { "xloop", 0x5814u, 0, {0} }, { "copy", 0x13FC0u, 0, { 13, 14, 15, 16 } },
+    { "quat15", 0x1A570u, 0, {0} }, { "hier", 0x179C0u, 0, {0} } };
 
 #define OVL(l1, h1, l2, h2) ((l1) < (h2) && (l2) < (h1))
 #define ADD(f, n) do { if (n) __atomic_fetch_add(&(f), (n), __ATOMIC_RELAXED); } while (0)
@@ -626,7 +640,7 @@ static inline uint32_t grp4(const uint8_t* ls, uint32_t p, uint32_t k, uint32_t 
 }
 
 /* 0x16320 on (gpr, ls): 1 = done, 0 = declined (*why) and nothing written */
-static int j218_blend(const u128* gpr, uint8_t* ls, int* why)
+static J218_FN_ATTR int j218_blend(const u128* gpr, uint8_t* ls, int* why)
 {
     const uint32_t sp = gpr[1]._u32[0], dst = gpr[3]._u32[0], wo = gpr[4]._u32[0], pa = gpr[5]._u32[0],
                    wa = gpr[6]._u32[0], pb = gpr[7]._u32[0], wb = gpr[8]._u32[0], n = gpr[10]._u32[0];
@@ -678,7 +692,7 @@ static int j218_blend(const u128* gpr, uint8_t* ls, int* why)
 /* 0x17280 on (gpr, ls): the same, over one float a joint. r3 = destination, r4 = output weight bytes, r5 / r7 = the
  * two arrays, r6 / r8 = their weight bytes, r9 = flag bytes (null = none), r10 = t, r11 = joints. It spills nothing
  * and changes no register a caller keeps. */
-static int j218_chan(const u128* gpr, uint8_t* ls, int* why)
+static J218_FN_ATTR int j218_chan(const u128* gpr, uint8_t* ls, int* why)
 {
     const uint32_t dst = gpr[3]._u32[0], wo = gpr[4]._u32[0], pa = gpr[5]._u32[0], wa = gpr[6]._u32[0],
                    pb = gpr[7]._u32[0], wb = gpr[8]._u32[0], fl = gpr[9]._u32[0], n = gpr[11]._u32[0];
@@ -723,7 +737,7 @@ static void spill_regs(const u128* gpr, uint8_t* ls, uint32_t sp, int cnt)
 }
 
 /* 0x1C510 on (gpr, ls): see the model above */
-static int j218_q3(const u128* gpr, uint8_t* ls, int* why)
+static J218_FN_ATTR int j218_q3(const u128* gpr, uint8_t* ls, int* why)
 {
     const uint32_t sp = gpr[1]._u32[0], r3 = gpr[3]._u32[0], n = gpr[4]._u32[0], dst = gpr[5]._u32[0], slots = gpr[6]._u32[0],
                    hp = gpr[7]._u32[0], flag = gpr[8]._u32[0] & 1u;
@@ -783,7 +797,7 @@ static int j218_q3(const u128* gpr, uint8_t* ls, int* why)
 }
 
 /* 0x17780 on (gpr, ls): see the model above */
-static int j218_xform(const u128* gpr, uint8_t* ls, int* why)
+static J218_FN_ATTR int j218_xform(const u128* gpr, uint8_t* ls, int* why)
 {
     const uint32_t dst = gpr[3]._u32[0], src = gpr[4]._u32[0], n = gpr[5]._u32[0];
     if (!n) return 1;
@@ -816,7 +830,7 @@ static int j218_xform(const u128* gpr, uint8_t* ls, int* why)
 }
 
 /* 0x18B80 on (gpr, ls): see the model above */
-static int j218_matmul(const u128* gpr, uint8_t* ls, int* why)
+static J218_FN_ATTR int j218_matmul(const u128* gpr, uint8_t* ls, int* why)
 {
     const uint32_t dst = gpr[3]._u32[0], pa = gpr[4]._u32[0], pb = gpr[5]._u32[0], n = gpr[6]._u32[0];
     if (!n) return 1;
@@ -879,6 +893,457 @@ static int j218_loop(u128* g, uint8_t* ls, int* why)
     return 1;
 }
 
+/* ---------------------------------------------------------------------------------- 0x13FC0: quadword copy */
+/* What 0x13FC0 does. r3 = destination, r4 = source, r5 = a count of quadwords: the job's copy of whole 48-byte joints (a pose copy:
+ * the callers pass 3 quadwords a joint). The lifted code copies 128 bytes at a time (it loads eight quadwords, then stores them) and
+ * the rest a quadword at a time, forwards; with the two ranges disjoint (or the same range) that is a plain copy, and the model
+ * declines every other overlap (the lifted order of loads and stores gives another result there). The pointers are used as the
+ * local store does (a quadword access ignores the low four bits). It returns nothing and the callers read none of r2..r79 after it
+ * but r13..r16 (the static liveness over its two call sites: 0x15850 and 0xEFD0), which it sets as the lifted code does: r13 =
+ * the count >> 3 (each lane), r14 = the source, r15 = the destination, r16 = the count (each lane a copy of the argument's). */
+static J218_FN_ATTR int j218_copy(u128* gpr, uint8_t* ls, int* why)
+{
+    const uint32_t dst = gpr[3]._u32[0], src = gpr[4]._u32[0], n = gpr[5]._u32[0];
+    const uint64_t lim = SPU_LS_SIZE;
+    if (n > lim / 16u) { *why = DECL_ARGS; return 0; }
+    const uint32_t d = dst & (SPU_LS_MASK & ~15u), s = src & (SPU_LS_MASK & ~15u);
+    const uint64_t span = 16ull * n;
+    if (n && (d + span > lim || s + span > lim)) { *why = DECL_ARGS; return 0; }
+    if (n && d != s && OVL(d, d + span, s, s + span)) { *why = DECL_OVERLAP; return 0; }
+    for (int k = 0; k < 4; k++) {
+        gpr[13]._u32[k] = gpr[5]._u32[k] >> 3; gpr[14]._u32[k] = gpr[4]._u32[k];
+        gpr[15]._u32[k] = gpr[3]._u32[k]; gpr[16]._u32[k] = gpr[5]._u32[k];
+    }
+    if (n && d != s) memcpy(ls + d, ls + s, (size_t)span);
+    return 1;
+}
+
+/* ---------------------------------------------------------------------------------- 0x1A570: 15-bit quaternions */
+/* What 0x1A570 does. It unpacks quaternions stored as 48 bits and writes each to the joint its slot names:
+ *     r3 = the joint array (a joint is 48 bytes, the quaternion its first quadword)   r4 = the packed data (6 bytes a quaternion)
+ *     r5 = the number of quaternions   r6 = the slot array (a halfword each: the joint number)   r7 = four shuffle patterns
+ * A record is a halfword h and a word w: three components a = h / 2^15, b = (w >> 17) / 2^15, c = ((w >> 2) & 0x7FFF) / 2^15, each
+ * scaled to x * sqrt(2) - sqrt(2)/2 (a multiply-add), and the two low bits of w (the index of the largest component, which is not
+ * stored); the largest one is rebuilt as sqrt(1 - a*a - b*b - c*c) in the job's estimate-and-refine form (the one of 0x1C510, but
+ * without its clamp of a negative radicand: the estimates take whatever the radicand is), and the pattern the index selects out of
+ * the four at r7 puts it back in place: w x y z for 0, x w y z, x y w z, x y z w. The job does eight quaternions a pass (the
+ * first four and the second four of a 48-byte block), the last pass in full, and reads one block and one slot quadword ahead; a
+ * pass stores its eight in a fixed order (3 6 1 7 5 0 4 2) which the model keeps, so two slots that name one joint end as the job's.
+ * The model declines a call whose stores could land in anything the job reads (the data and the slot array with the block read
+ * ahead, the patterns, the job's constant pool) or outside the store: it then reads and stores in one order and sees what the job sees.
+ * The floats are exact for any 16- and 15-bit fields (they are below 2^16, so every conversion is exact); only the radicand needs
+ * a form: the raw one when it is in [2^-100, 2) on every lane (a positive normal number: the estimates and the products stay
+ * finite), the speculative one and then the exact one otherwise, as the other models here. */
+#define F_SQ2   0x3FB504F3u                                /* sqrt(2) */
+#define F_NSQ2H 0xBF3504F3u                                /* -sqrt(2)/2: (-1/2) * sqrt(2) as the SPU multiplies them */
+static const PoolQ k_pool_q15[] = {
+    PQ(0x1E150u, 0x0C0D0E0Fu, 0x1C1D1E1Fu, 0x08090A0Bu, 0x18191A1Bu), PQ(0x1E170u, 0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu),
+    PQ(0x1E180u, 0x08090A0Bu, 0x0C0D0E0Fu, 0x10111213u, 0x14151617u), PQ(0x1E1A0u, 0x04050607u, 0x14151617u, 0x00010203u, 0x10111213u),
+    PQ(0x1E1D0u, 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u), PQ(0x1E3A0u, 0x80800001u, 0x80800203u, 0x80800405u, 0x80800607u),
+    PQ(0x1E430u, 0x80800809u, 0x80800E0Fu, 0x80801415u, 0x80801A1Bu), PQ(0x1E440u, 0x80800809u, 0x80800A0Bu, 0x80800C0Du, 0x80800E0Fu),
+    PQ(0x1E450u, 0x80800001u, 0x80800607u, 0x80800C0Du, 0x80801213u), PQ(0x1E460u, 0x0A0B0C0Du, 0x10111213u, 0x16171819u, 0x1C1D1E1Fu),
+    PQ(0x1E470u, 0x02030405u, 0x08090A0Bu, 0x0E0F1011u, 0x14151617u),
+};
+static const uint8_t k_perm_q15[4][16] = {                 /* the four patterns at r7, by the index */
+    { PB_(0x0C0D0E0Fu), PB_(0x00010203u), PB_(0x04050607u), PB_(0x08090A0Bu) },
+    { PB_(0x00010203u), PB_(0x0C0D0E0Fu), PB_(0x04050607u), PB_(0x08090A0Bu) },
+    { PB_(0x00010203u), PB_(0x04050607u), PB_(0x0C0D0E0Fu), PB_(0x08090A0Bu) },
+    { PB_(0x00010203u), PB_(0x04050607u), PB_(0x08090A0Bu), PB_(0x0C0D0E0Fu) } };
+#define Q15_POOL_LO 0x1E140u
+#define Q15_POOL_HI 0x1E480u
+
+ALW V q15_cvt(V x) { return UV_(vcvtq_n_f32_u32(x, 15)); }   /* cuflt(x, 140): x / 2^15, exact below 2^16 */
+
+/* four quaternions: h = the halfwords, w = the words (lane i = quaternion i). Gives a b c and the rebuilt fourth, and the radicand */
+ALW void q15_set(const int m, spu_spec_acc* c, V h, V w, V* a_, V* b_, V* c_, V* w_, V* t_)
+{
+    const V sq2 = K_(F_SQ2), nh = K_(F_NSQ2H), one = K_(F_ONE);
+    const V a = fma_(m, c, q15_cvt(h), sq2, nh);
+    const V b = fma_(m, c, q15_cvt(vshrq_n_u32(w, 17)), sq2, nh);
+    const V cc = fma_(m, c, q15_cvt(vandq_u32(vshrq_n_u32(w, 2), K_(0x7FFFu))), sq2, nh);
+    V t = fnms_(m, c, a, a, one);
+    t = fnms_(m, c, b, b, t);
+    t = fnms_(m, c, cc, cc, t);
+    const V r = recip_(t, W_(spu_frsqest(U_(t))));
+    const V p = fm_(m, c, t, r), hh = fm_(m, c, r, K_(F_HALF));
+    const V g = fma_(m, c, hh, fnms_(m, c, p, r, one), r);
+    *a_ = a; *b_ = b; *c_ = cc; *t_ = t;
+    *w_ = fm_(m, c, g, t);
+}
+
+static J218_FN_ATTR int j218_q15(const u128* gpr, uint8_t* ls, int* why)
+{
+    const uint32_t dst = gpr[3]._u32[0], data = gpr[4]._u32[0], n = gpr[5]._u32[0], list = gpr[6]._u32[0], tab = gpr[7]._u32[0];
+    if (!n) return 1;
+    if (n > 0x10000u || ((dst | data | list | tab) & 15u)) { *why = DECL_ARGS; return 0; }
+    const uint32_t K = (n + 7) >> 3;                       /* passes */
+    const uint64_t lim = SPU_LS_SIZE, dEnd = data + 48ull * (K + 1), lEnd = list + 16ull * (K + 1);   /* each read one block ahead */
+    if (dEnd > lim || lEnd > lim || tab + 64ull > lim || dst >= lim || !pool_ok(ls, k_pool_q15, (int)(sizeof k_pool_q15 / sizeof k_pool_q15[0])) ||
+        memcmp(ls + tab, k_perm_q15, sizeof k_perm_q15)) { *why = DECL_ARGS; return 0; }
+    /* where the stores go, against everything the job reads: the extent of the slots first (the stores are then in one run of the store,
+     * away from the reads), else every store on its own */
+    {
+        uint32_t smin = ~0u, smax = 0;
+        for (uint64_t i = 0; i < 8ull * K; i++) { const uint32_t sl = be16(ls + list + 2 * i); smin = sl < smin ? sl : smin; smax = sl > smax ? sl : smax; }
+        const uint64_t da = dst & (SPU_LS_MASK & ~15u), w0 = da + 48ull * smin, w1 = da + 48ull * smax + 16;
+        if (w1 > lim || OVL(w0, w1, data, dEnd) || OVL(w0, w1, list, lEnd) || OVL(w0, w1, tab, tab + 64ull) || OVL(w0, w1, Q15_POOL_LO, Q15_POOL_HI))
+            for (uint64_t i = 0; i < 8ull * K; i++) {
+                const uint64_t at = ((uint64_t)dst + 48ull * be16(ls + list + 2 * i)) & (SPU_LS_MASK & ~15u);
+                if (OVL(at, at + 16, data, dEnd) || OVL(at, at + 16, list, lEnd) || OVL(at, at + 16, tab, tab + 64ull) ||
+                    OVL(at, at + 16, Q15_POOL_LO, Q15_POOL_HI)) { *why = DECL_OVERLAP; return 0; }
+            }
+    }
+    unsigned nspec = 0, nexact = 0;
+    for (uint32_t g = 0; g < K; g++) {
+        const uint8_t* P = ls + data + 48u * g;
+        const uint8_t* L = ls + list + 16u * g;
+        uint32_t hv[8], wv[8], sl[8];
+        float fa[8], fb[8], fc[8], fw[8];
+        for (int j = 0; j < 8; j++) { hv[j] = be16(P + 6 * j); wv[j] = be32(P + 6 * j + 2); sl[j] = be16(L + 2 * j); }
+        for (int s = 0; s < 2; s++) {
+            const V h = vld1q_u32(&hv[4 * s]), w = vld1q_u32(&wv[4 * s]);
+            V a, b, c, wq, t;
+            spu_spec_acc acc = SPU_SPEC_INIT();
+            q15_set(M_RAW, &acc, h, w, &a, &b, &c, &wq, &t);
+            if (__builtin_expect(vmaxvq_u32(vsubq_u32(t, K_(0x0D800000u))) >= 0x32800000u, 0)) {   /* not a positive normal in [2^-100, 2) */
+                nspec++;
+                q15_set(M_SPEC, &acc, h, w, &a, &b, &c, &wq, &t);
+                if (__builtin_expect(!SPU_SPEC_OK(acc), 0)) { q15_set(M_EXACT, &acc, h, w, &a, &b, &c, &wq, &t); nexact++; }
+            }
+            vst1q_u32((uint32_t*)&fa[4 * s], a); vst1q_u32((uint32_t*)&fb[4 * s], b);
+            vst1q_u32((uint32_t*)&fc[4 * s], c); vst1q_u32((uint32_t*)&fw[4 * s], wq);
+        }
+        static const uint8_t order[8] = { 3, 6, 1, 7, 5, 0, 4, 2 };
+        for (int k = 0; k < 8; k++) {
+            const int j = order[k];
+            uint32_t xa, xb, xc, xw, o[4];
+            memcpy(&xa, &fa[j], 4); memcpy(&xb, &fb[j], 4); memcpy(&xc, &fc[j], 4); memcpy(&xw, &fw[j], 4);
+            switch (wv[j] & 3u) {
+            case 0:  o[0] = xw; o[1] = xa; o[2] = xb; o[3] = xc; break;
+            case 1:  o[0] = xa; o[1] = xw; o[2] = xb; o[3] = xc; break;
+            case 2:  o[0] = xa; o[1] = xb; o[2] = xw; o[3] = xc; break;
+            default: o[0] = xa; o[1] = xb; o[2] = xc; o[3] = xw; break;
+            }
+            SQ(ls, (dst + 48u * sl[j]) & (SPU_LS_MASK & ~15u), vld1q_u32(o));
+        }
+    }
+    ADD(s_st[FN_Q15].groups, K); ADD(s_st[FN_Q15].spec, nspec); ADD(s_st[FN_Q15].exact, nexact);
+    return 1;
+}
+
+/* ---------------------------------------------------------------------------------- 0x179C0: the hierarchy pass */
+/* What 0x179C0 does. It makes the joints of one level of the skeleton: a list of words, four to a quadword, each naming a joint
+ * (the high halfword, d) and its parent (the low 15 bits, p; 0x4000 and up = no parent: the record at r5, the identity) with a flag
+ * (bit 15: the inverse scale). For each, with the arrays
+ *     r3 = P, the world joints (48 bytes each: rotation q0, translation q1, scale q2; the pass writes P[d]; P[p] is the parent's)
+ *     r4 = Q, the local joints (Q[d] is the joint's own, Q[p].q2 the parent's local scale)   r5 = the record of "no parent"
+ *     r6 = the list   r7 = the number of words
+ * it computes the rotation q = (parent rotation) * (local rotation) as four quaternions at a time (the lanes are four joints),
+ * normalises it by the estimate and one Newton step, rotates the local translation by the parent's rotation (2 * cross products)
+ * and adds the parent's translation, and multiplies the two scales, the parent's scale divided where the flag says so (a
+ * reciprocal by the estimate and one Newton step). The code is the transposes of four joints' quadwords, 85 float operations and
+ * 12 stores a group of four joints; the model is that code statement by statement on NEON registers (the numbers in the
+ * comments are the lifted statements' own), in one group at a time: the job's long list is a software pipeline of the same
+ * group (0x17F1C and 0x17DB8 loop; 0x18320 is the loop for one group) and the model replaces both, which gives the same stores
+ * when no joint's record is read after another one's is written (a level of the skeleton only names parents of the levels
+ * before it); the model checks that and declines otherwise. It also checks that no store lands in the list (the job reads one
+ * group ahead), the constants, or is made twice. The padding words of the last group are computed and stored like the others.
+ * Spills r80..r110 below the stack pointer first (and the lifted code restores them), leaves r2..r79 to the caller.
+ * Floats: the raw form when every quadword loaded is zero or a normal number in [2^-24, 2^20] in magnitude (the reciprocals'
+ * operands nonzero) and the squared length of each rotation is in [2^-100, 2^100]: then no operation can overflow or come
+ * out denormal, and only the sign of a zero can differ (the stores flush it). Otherwise the speculative form, then the exact one. */
+static const PoolQ k_pool_h[] = {
+    PQ(0x1E150u, 0x0C0D0E0Fu, 0x1C1D1E1Fu, 0x08090A0Bu, 0x18191A1Bu), PQ(0x1E160u, 0x0C0D0E0Fu, 0x0C0D0E0Fu, 0x0C0D0E0Fu, 0x0C0D0E0Fu),
+    PQ(0x1E170u, 0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu), PQ(0x1E180u, 0x08090A0Bu, 0x0C0D0E0Fu, 0x10111213u, 0x14151617u),
+    PQ(0x1E190u, 0x08090A0Bu, 0x08090A0Bu, 0x08090A0Bu, 0x08090A0Bu), PQ(0x1E1A0u, 0x04050607u, 0x14151617u, 0x00010203u, 0x10111213u),
+    PQ(0x1E1B0u, 0x04050607u, 0x04050607u, 0x04050607u, 0x04050607u), PQ(0x1E1D0u, 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u),
+    PQ(0x1E200u, 0x00010203u, 0x00010203u, 0x00010203u, 0x00010203u),
+};
+/* shufb(a, b, p) for a constant pattern p of the pool, on registers held as words (lane = word): the byte table on the words' own bytes */
+static uint8x16_t perm_make(uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3)
+{
+    const uint32_t p[4] = { p0, p1, p2, p3 };
+    uint8_t ix[16];
+    for (int j = 0; j < 16; j++) {
+        const uint32_t s = (p[j >> 2] >> (24 - 8 * (j & 3))) & 0xFFu;   /* the pattern's byte j: 0..31, a (0..15) or b (16..31) */
+        ix[4 * (j >> 2) + 3 - (j & 3)] = (uint8_t)((s >= 16 ? 16 : 0) + 4 * ((s & 15) >> 2) + 3 - (s & 3));
+    }
+    return vld1q_u8(ix);
+}
+static uint8x16_t s_pm41, s_pm42, s_pm57, s_pm58, s_pm59;
+static int s_pm_ready;
+static void perm_init(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_pm_ready, __ATOMIC_ACQUIRE), 0)) {
+        s_pm41 = perm_make(0x04050607u, 0x14151617u, 0x00010203u, 0x10111213u);
+        s_pm42 = perm_make(0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u);
+        s_pm57 = perm_make(0x08090A0Bu, 0x0C0D0E0Fu, 0x10111213u, 0x14151617u);
+        s_pm58 = perm_make(0x0C0D0E0Fu, 0x1C1D1E1Fu, 0x08090A0Bu, 0x18191A1Bu);
+        s_pm59 = perm_make(0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu);
+        __atomic_store_n(&s_pm_ready, 1, __ATOMIC_RELEASE);
+    }
+}
+ALW V shuf_(V a, V b, uint8x16_t ix)
+{
+    uint8x16x2_t t = { { vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b) } };
+    return vreinterpretq_u32_u8(vqtbl2q_u8(t, ix));
+}
+ALW V fa_(int m, spu_spec_acc* c, V x, V y)
+{
+    if (m == M_RAW) { float32x4_t f = FV_(x); OPAQUE_(f); return UV_(vaddq_f32(f, FV_(y))); }
+    return m == M_SPEC ? W_(spu_fa_spec(U_(x), U_(y), c)) : W_(spu_fa_lean(U_(x), U_(y)));
+}
+ALW V est_(V x) { return W_(spu_frest(U_(x))); }
+ALW V rsqest_(V x) { return W_(spu_frsqest(U_(x))); }
+
+/* One group of four joints (lane = joint). pq0 / pt / pps: the parents' rotation, translation, scale quadwords; qps: the parents'
+ * local scale (reciprocated); lq0 / lt / lsc: the joints' own local rotation, translation, scale; flag: the inverse-scale masks.
+ * Gives the 12 stored quadwords: rot, tr, sc of each joint, and the squared length of the rotations (for the raw form's bound). */
+ALW void hier_group(const int m, spu_spec_acc* c, const V* pq0, const V* pt, const V* pps, const V* qps, const V* lq0, const V* lt,
+                    const V* lsc, V flag, V* rot, V* tr, V* sc, V* len2)
+{
+#define FM(x, y)       fm_(m, c, (x), (y))
+#define FA(x, y)       fa_(m, c, (x), (y))
+#define FMA(x, y, z)   fma_(m, c, (x), (y), (z))
+#define FNMS(x, y, z)  fnms_(m, c, (x), (y), (z))
+    const V one = K_(F_ONE), half = K_(F_HALF), two = K_(0x40000000u);
+    static const uint32_t k56[4] = { 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    const V r56 = vld1q_u32(k56);                                                                      /* fsmbi(0xFF): words 2 and 3 */
+    const V L37_21 = shuf_(pq0[2], pq0[3], s_pm58), L36_22 = shuf_(pq0[0], pq0[1], s_pm59);          /* 35, 36 */
+    const V L26_23 = shuf_(pq0[0], pq0[1], s_pm42), L27_24 = shuf_(pq0[2], pq0[3], s_pm41);          /* 37, 38 */
+    const V L29_25 = shuf_(lq0[2], lq0[3], s_pm41);                                                   /* 39 */
+    const V r18 = sel_(L36_22, L37_21, r56);                                                          /* 40 */
+    const V L28_26 = shuf_(lq0[0], lq0[1], s_pm42);                                                   /* 41 */
+    const V L30_27 = shuf_(L36_22, L37_21, s_pm57);                                                   /* 42 */
+    const V r17 = sel_(L26_23, L27_24, r56);                                                          /* 43 */
+    const V L23_28 = shuf_(lq0[0], lq0[1], s_pm59), L24_29 = shuf_(lq0[2], lq0[3], s_pm58);          /* 44, 45 */
+    const V L73_30 = sel_(L28_26, L29_25, r56), L76_31 = shuf_(L28_26, L29_25, s_pm57);             /* 46, 47 */
+    const V r16 = shuf_(L26_23, L27_24, s_pm57);                                                      /* 48 */
+    const V L107_32 = FM(L30_27, L73_30);                                                             /* 49 */
+    const V L102_33 = sel_(L23_28, L24_29, r56), r69 = shuf_(L23_28, L24_29, s_pm57);               /* 51, 52 */
+    const V L92_34 = FM(L30_27, L76_31), L89_36 = FM(L30_27, L102_33), L77_39 = FM(L30_27, r69);    /* 53, 55, 58 */
+    const V L72_41 = FMA(r17, r69, L107_32);                                                          /* 60 */
+    const V L68_43 = est_(qps[0]);                                                                    /* 62 */
+    const V L66_44 = FNMS(r17, L102_33, L92_34), L39_46 = FMA(r17, L76_31, L89_36);                 /* 63, 65 */
+    const V L23_47 = FM(lt[2], pps[2]);                                                               /* 67 */
+    const V L28_49 = recip_(qps[0], L68_43);                                                          /* 69 */
+    const V L25_51 = FMA(r16, L102_33, L72_41), L74_53 = FMA(r16, r69, L66_44);                     /* 72, 74 */
+    const V L70_55 = FNMS(r16, L73_30, L39_46);                                                       /* 76 */
+    const V L66_56 = est_(qps[1]);                                                                    /* 77 */
+    const V r77 = FNMS(r17, L73_30, L77_39);                                                          /* 78 */
+    const V L24_58 = FM(lt[3], pps[3]), L31_60 = FM(lt[0], pps[0]);                                  /* 80, 82 */
+    const V r9 = FNMS(r18, L76_31, L25_51), r8 = FMA(r18, L73_30, L74_53);                           /* 84, 86 */
+    const V L29_63 = FM(lt[1], pps[1]);                                                               /* 88 */
+    const V r7 = FMA(r18, r69, L70_55);                                                               /* 90 */
+    const V L103_65 = FNMS(r16, L76_31, r77);                                                         /* 92 */
+    const V L32_66 = est_(qps[2]);                                                                    /* 93 */
+    const V L26_67 = recip_(qps[1], L66_56);                                                          /* 94 */
+    const V L101_68 = shuf_(L23_47, L24_58, s_pm41), L98_69 = shuf_(L23_47, L24_58, s_pm58);        /* 95, 96 */
+    const V r68 = FM(r9, r9);                                                                         /* 97 */
+    const V L27_70 = est_(qps[3]);                                                                    /* 98 */
+    const V L25_71 = recip_(qps[2], L32_66);                                                          /* 99 */
+    const V L100_72 = shuf_(L31_60, L29_63, s_pm42), L97_73 = shuf_(L31_60, L29_63, s_pm59);        /* 100, 101 */
+    const V r107 = FNMS(r18, L102_33, L103_65);                                                       /* 102 */
+    const V L110_74 = recip_(qps[3], L27_70);                                                         /* 104 */
+    const V L102_75 = vdupq_laneq_u32(flag, 0);                                                       /* 105 */
+    const V L105_76 = sel_(L100_72, L101_68, r56), L108_77 = shuf_(L100_72, L101_68, s_pm57);       /* 106, 107 */
+    const V r38 = FMA(r8, r8, r68);                                                                   /* 108 */
+    const V L103_79 = sel_(L97_73, L98_69, r56);                                                      /* 110 */
+    const V r96 = vdupq_laneq_u32(flag, 3), L98_80 = vdupq_laneq_u32(flag, 2), L100_81 = vdupq_laneq_u32(flag, 1);   /* 111, 113, 115 */
+    const V r37 = FM(r18, L105_76), r39 = FM(r16, L103_79), r40 = FM(r17, L108_77);                  /* 112, 114, 116 */
+    const V L27_82 = FNMS(qps[1], L26_67, one);                                                       /* 118 */
+    const V r32 = FMA(r7, r7, r38);                                                                   /* 119 */
+    const V L95_83 = FNMS(qps[3], L110_74, one);                                                      /* 120 */
+    const V L31_84 = FNMS(r17, L103_79, r37), r33 = FNMS(r18, L108_77, r39), r34 = FNMS(r16, L105_76, r40);   /* 121-123 */
+    const V r24 = FNMS(qps[2], L25_71, one);                                                          /* 124 */
+    const V r92 = FMA(r107, r107, r32);                                                               /* 125 */
+    const V r29 = FNMS(qps[0], L28_49, one);                                                          /* 126 */
+    const V L91_85 = FMA(L30_27, L108_77, L31_84), L93_86 = FMA(L30_27, L105_76, r33), r94 = FMA(L30_27, L103_79, r34);   /* 127-129 */
+    const V r89 = FMA(L27_82, L26_67, L26_67), L70_87 = FMA(L95_83, L110_74, L110_74);               /* 130, 131 */
+    const V L85_88 = rsqest_(r92);                                                                    /* 132 */
+    const V r86 = FMA(r24, L25_71, L25_71);                                                           /* 133 */
+    const V r23 = FM(r17, L91_85), r87 = FM(r18, L93_86);                                            /* 134, 135 */
+    const V r71 = recip_(r92, L85_88);                                                                /* 136 */
+    const V L88_89 = FM(r16, r94);                                                                    /* 137 */
+    const V L90_90 = FMA(r29, L28_49, L28_49);                                                        /* 138 */
+    const V r27 = FNMS(r16, L93_86, r23), L72_91 = FNMS(r17, r94, r87);                              /* 139, 140 */
+    const V r36 = FM(lsc[1], pps[1]);                                                                 /* 141 */
+    const V r75 = FM(r92, r71);                                                                       /* 142 */
+    const V L110_92 = FNMS(r18, L91_85, L88_89);                                                      /* 143 */
+    const V L74_93 = FM(r71, half);                                                                   /* 144 */
+    const V r88 = FMA(two, r27, L103_79), r85 = FMA(two, L72_91, L108_77);                           /* 145, 146 */
+    const V L73_94 = FM(lsc[2], pps[2]);                                                              /* 147 */
+    const V r91 = FNMS(r75, r71, one);                                                                /* 148 */
+    const V r79 = FMA(two, L110_92, L105_76);                                                         /* 149 */
+    const V r98 = sel_(one, r86, L98_80), r95 = sel_(one, L90_90, L102_75);                          /* 150, 151 */
+    const V r90 = FM(lsc[3], pps[3]);                                                                 /* 152 */
+    const V r13 = FM(L73_94, r98);                                                                    /* 153 */
+    const V r106 = shuf_(r88, one, s_pm41);                                                           /* 154 */
+    const V r10 = FMA(L74_93, r91, r71);                                                              /* 155 */
+    const V r66 = FM(lsc[0], pps[0]);                                                                 /* 156 */
+    const V L102_95 = shuf_(r79, r85, s_pm42);                                                        /* 157 */
+    const V L108_96 = sel_(one, L70_87, r96);                                                         /* 158 */
+    const V r110 = shuf_(r79, r85, s_pm59), r93 = sel_(one, r89, L100_81);                           /* 159, 160 */
+    const V r11 = shuf_(r88, one, s_pm58);                                                            /* 161 */
+    const V r25 = FM(r90, L108_96);                                                                   /* 162 */
+    const V r12 = sel_(L102_95, r106, r56), r14 = shuf_(L102_95, r106, s_pm57);                      /* 163, 164 */
+    const V r72 = FM(r9, r10), r73 = FM(r8, r10);                                                     /* 165, 166 */
+    const V r63 = shuf_(r110, r11, s_pm57);                                                           /* 167 */
+    const V r74 = FM(r7, r10), r76 = FM(r107, r10);                                                   /* 168, 169 */
+    const V L62_97 = FA(r12, pt[0]);                                                                  /* 170 */
+    const V r70 = sel_(r110, r11, r56);                                                               /* 171 */
+    const V r100 = FM(r66, r95);                                                                      /* 172 */
+    const V r78 = FA(r14, pt[1]);                                                                     /* 173 */
+    const V r103 = shuf_(r72, r73, s_pm42);                                                           /* 174 */
+    const V r105 = FM(r36, r93);                                                                      /* 175 */
+    const V r108 = shuf_(r72, r73, s_pm59);                                                           /* 176 */
+    const V r101 = FA(r70, pt[2]);                                                                    /* 177 */
+    const V r109 = shuf_(r74, r76, s_pm41);                                                           /* 178 */
+    const V r102 = FA(r63, pt[3]);                                                                    /* 179 */
+    const V r26 = shuf_(r74, r76, s_pm58);                                                            /* 180 */
+    const V r28 = sel_(r103, r109, r56), r30 = shuf_(r103, r109, s_pm57);                            /* 183, 184 */
+    const V r31 = sel_(r108, r26, r56), r62 = shuf_(r108, r26, s_pm57);                              /* 185, 186 */
+    rot[0] = r28; rot[1] = r30; rot[2] = r31; rot[3] = r62;
+    tr[0] = L62_97; tr[1] = r78; tr[2] = r101; tr[3] = r102;
+    sc[0] = r100; sc[1] = r105; sc[2] = r13; sc[3] = r25;
+    *len2 = r92;
+#undef FM
+#undef FA
+#undef FMA
+#undef FNMS
+}
+
+/* the raw form's input bounds: a word that is operated on may be anything of magnitude below 2^24 (a denormal is a zero to the SPU and to the
+ * NEON in flush mode alike, and a product that underflows is flushed by both); a word that is reciprocated must be a normal number in
+ * [2^-24, 2^24) (its reciprocal is then one too, and no product below can leave the range of a float: the largest is 2^24 * 2^24 * 2^24 * 2^24
+ * and the squared lengths are checked besides). A word of exponent 255 or beyond 2^24 is for the other forms. */
+/* one group of four words of the list */
+static J218_FN_ATTR void hier_one(uint8_t* ls, uint32_t P, uint32_t Q, uint32_t FB, uint32_t list, uint32_t g, unsigned* nspec, unsigned* nexact)
+{
+    const uint32_t QM = SPU_LS_MASK & ~15u;
+    const uint32_t lo = list & QM;
+    V pq0[4], pt[4], pps[4], qps[4], lq0[4], lt[4], lsc[4], flag;
+    uint32_t dd[4];
+    for (int k = 0; k < 4; k++) {
+        const uint32_t w = be32(ls + lo + 16u * g + 4u * (uint32_t)k), p = w & 0x7FFFu;
+        const uint32_t pb = p > 0x3FFFu ? FB : P + 48u * p, qb = p > 0x3FFFu ? FB : Q + 48u * p, d = 48u * (w >> 16);
+        dd[k] = d;
+        pq0[k] = LQ(ls, pb & QM); pt[k] = LQ(ls, (pb + 0x10u) & QM); pps[k] = LQ(ls, (pb + 0x20u) & QM);
+        qps[k] = LQ(ls, (qb + 0x20u) & QM);
+        lq0[k] = LQ(ls, (Q + d) & QM); lt[k] = LQ(ls, (Q + d + 0x10u) & QM); lsc[k] = LQ(ls, (Q + d + 0x20u) & QM);
+    }
+    {
+        uint32_t w4[4];
+        for (int k = 0; k < 4; k++) w4[k] = be32(ls + lo + 16u * g + 4u * (uint32_t)k);
+        flag = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(vshlq_n_u32(vld1q_u32(w4), 16)), 31));
+    }
+    V rot[4], tr[4], sc[4], len2;
+    spu_spec_acc acc = SPU_SPEC_INIT();
+    int raw;
+    {   /* the raw form's input bounds over all 28 quadwords: one maximum of the operated-on magnitudes, one of the reciprocated words' distance below 2^-24 */
+        V mx = K_(0), mr = K_(0);
+#define MXQ(x) mx = vmaxq_u32(mx, vandq_u32((x), K_(0x7FFFFFFFu)))
+        for (int k = 0; k < 4; k++) {
+            MXQ(pq0[k]); MXQ(pt[k]); MXQ(pps[k]); MXQ(lq0[k]); MXQ(lt[k]); MXQ(lsc[k]);
+            mr = vmaxq_u32(mr, vsubq_u32(vandq_u32(qps[k], K_(0x7FFFFFFFu)), K_(0x33800000u)));
+        }
+#undef MXQ
+        raw = vmaxvq_u32(mx) < 0x4B800000u && vmaxvq_u32(mr) < 0x18000000u;   /* operated on: < 2^24; reciprocated: in [2^-24, 2^24) (zero and below wrap above) */
+    }
+    if (raw) {
+        hier_group(M_RAW, &acc, pq0, pt, pps, qps, lq0, lt, lsc, flag, rot, tr, sc, &len2);
+        raw = vmaxvq_u32(vsubq_u32(len2, K_(0x0D800000u))) < (201u << 23);    /* every squared length in [2^-100, 2^100] */
+    }
+    if (!raw) {
+        (*nspec)++;
+        hier_group(M_SPEC, &acc, pq0, pt, pps, qps, lq0, lt, lsc, flag, rot, tr, sc, &len2);
+        if (__builtin_expect(!SPU_SPEC_OK(acc), 0)) { hier_group(M_EXACT, &acc, pq0, pt, pps, qps, lq0, lt, lsc, flag, rot, tr, sc, &len2); (*nexact)++; }
+    }
+    /* the stores, in the lifted order (joint 0: tr sc rot; 1: tr rot sc; 2: rot tr sc; 3: rot tr sc; only a repeated joint could tell) */
+#define STQ(off, base, v) SQ(ls, (base + dd[off] ) & QM, flush_(raw ? M_RAW : M_SPEC, v))
+    STQ(0, P + 16u, tr[0]); STQ(0, P + 32u, sc[0]); STQ(0, P, rot[0]);
+    STQ(1, P + 16u, tr[1]); STQ(1, P, rot[1]); STQ(1, P + 32u, sc[1]);
+    STQ(2, P, rot[2]); STQ(2, P + 16u, tr[2]); STQ(2, P + 32u, sc[2]);
+    STQ(3, P, rot[3]); STQ(3, P + 16u, tr[3]); STQ(3, P + 32u, sc[3]);
+#undef STQ
+
+}
+
+static _Thread_local uint8_t* t_hmap;                       /* the hazard map: one byte a quadword of the store, all zero between calls (made on first use: a thread's static TLS stays small) */
+static _Thread_local uint16_t* t_hlist;                    /* the quadwords marked in it, to clear them */
+static int hmap_get(void)
+{
+    if (!t_hmap) t_hmap = (uint8_t*)calloc(SPU_LS_SIZE / 16, 1);
+    if (!t_hlist) t_hlist = (uint16_t*)malloc(3u * 1024u * sizeof(uint16_t));
+    return t_hmap && t_hlist;
+}
+
+static J218_FN_ATTR int j218_hier(const u128* gpr, uint8_t* ls, int* why)
+{
+    const uint32_t sp = gpr[1]._u32[0], P = gpr[3]._u32[0], Q = gpr[4]._u32[0], FB = gpr[5]._u32[0], list = gpr[6]._u32[0], n = gpr[7]._u32[0];
+    const uint64_t lim = SPU_LS_SIZE;
+    if (n > 0x400u || sp < 0x1F0u || sp > lim) { *why = DECL_ARGS; return 0; }
+    const uint32_t groups = (n + 3) >> 2, QM = SPU_LS_MASK & ~15u;
+    if (n) {
+        if (!pool_ok(ls, k_pool_h, (int)(sizeof k_pool_h / sizeof k_pool_h[0]))) { *why = DECL_ARGS; return 0; }
+        const uint32_t lo = list & QM, lq = 16u * (groups + 1);
+        if (lo + (uint64_t)lq > lim || OVL(lo, lo + (uint64_t)lq, sp - 0x1F0u, sp)) { *why = DECL_ARGS; return 0; }   /* the list reads the job spills over */
+        const uint32_t ne = 4u * groups;
+        /* hazards. The pass reads the world array's parents and writes its joints: that order is kept (the stores of a group come before the
+         * next group's loads, as in the lifted pipeline; the fuzz in switch/natives/job218_test shows it). What it must not do is store into
+         * what is read AHEAD of the stores in the job (the list, the constants) or read the local array and the no-parent record after a
+         * store (they are read early in the job's pipeline). The common case is told by the extents of the joints named: all of the stores in
+         * one run of the world array, away from the list, the constants and the other reads. Otherwise a map of the stored quadwords decides. */
+        uint32_t dmin = ~0u, dmax = 0, pmin = ~0u, pmax = 0;
+        int anyfb = 0;
+        for (uint32_t e = 0; e < ne; e++) {
+            const uint32_t w = be32(ls + lo + 4u * e), d = w >> 16, p = w & 0x7FFFu;
+            dmin = d < dmin ? d : dmin; dmax = d > dmax ? d : dmax;
+            if (p > 0x3FFFu) anyfb = 1; else { pmin = p < pmin ? p : pmin; pmax = p > pmax ? p : pmax; }
+        }
+        const uint64_t Pa = P & QM, Qa = Q & QM, Fa = FB & QM;
+        int fast = Pa + 48ull * dmax + 48 <= lim && Qa + 48ull * dmax + 48 <= lim && (!anyfb || Fa + 48 <= lim) && (pmax < pmin || Qa + 48ull * pmax + 48 <= lim);
+        if (fast) {
+            const uint64_t w0 = Pa + 48ull * dmin, w1 = Pa + 48ull * dmax + 48;
+            if (OVL(w0, w1, lo, lo + (uint64_t)lq) || OVL(w0, w1, 0x1E100u, 0x1E500u) || OVL(w0, w1, Qa + 48ull * dmin, Qa + 48ull * dmax + 48) ||
+                (pmax >= pmin && OVL(w0, w1, Qa + 48ull * pmin + 32, Qa + 48ull * pmax + 48)) || (anyfb && OVL(w0, w1, Fa, Fa + 48))) fast = 0;
+        }
+        if (!fast) {
+            ADD(s_st[FN_HIER].map, 1);
+            if (!hmap_get()) { *why = DECL_ARGS; return 0; }
+            uint8_t* const map = t_hmap;
+            uint16_t* const marked = t_hlist;
+            uint32_t nm = 0;
+            int bad = 0;
+            for (uint32_t e = 0; e < ne; e++) {                                /* the quadwords stored */
+                const uint32_t d = 48u * (be32(ls + lo + 4u * e) >> 16);
+                for (uint32_t k = 0; k < 3; k++) {
+                    const uint32_t q = ((P + d + 16u * k) & QM) >> 4;
+                    if (!map[q]) { map[q] = 1; marked[nm++] = (uint16_t)q; }  /* (two words naming one joint are fine: the stores keep the lifted order) */
+                }
+            }
+            for (uint32_t q = lo >> 4; q < (lo >> 4) + groups + 1; q++) bad |= map[q];                /* ... not in the list */
+            for (uint32_t q = 0x1E100u >> 4; q < 0x1E500u >> 4; q++) bad |= map[q];                   /* ... nor the constants */
+            for (uint32_t e = 0; e < ne && !bad; e++) {                        /* ... nor in what the other arrays are read from */
+                const uint32_t w = be32(ls + lo + 4u * e), p = w & 0x7FFFu, d = 48u * (w >> 16);
+                const uint32_t qb = p > 0x3FFFu ? FB : Q + 48u * p;
+                for (uint32_t k = 0; k < 3; k++)
+                    if (map[((Q + d + 16u * k) & QM) >> 4] || (p > 0x3FFFu && map[((FB + 16u * k) & QM) >> 4])) bad = 1;
+                if (map[((qb + 0x20u) & QM) >> 4]) bad = 1;
+            }
+            for (uint32_t i = 0; i < nm; i++) map[marked[i]] = 0;
+            if (bad) { *why = DECL_OVERLAP; return 0; }
+        }
+    }
+    spill_regs(gpr, ls, sp, 31);
+    if (!n) return 1;
+    perm_init();
+    unsigned nspec = 0, nexact = 0;
+    for (uint32_t g = 0; g < groups; g++) hier_one(ls, P, Q, FB, list, g, &nspec, &nexact);
+    ADD(s_st[FN_HIER].groups, groups); ADD(s_st[FN_HIER].spec, nspec); ADD(s_st[FN_HIER].exact, nexact);
+    return 1;
+}
+
 static int j218_core(int fn, u128* gpr, uint8_t* ls, int* why)
 {
     switch (fn) {
@@ -887,12 +1352,16 @@ static int j218_core(int fn, u128* gpr, uint8_t* ls, int* why)
     case FN_XFORM: return j218_xform(gpr, ls, why);
     case FN_MATMUL: return j218_matmul(gpr, ls, why);
     case FN_LOOP:  return j218_loop(gpr, ls, why);
+    case FN_COPY:  return j218_copy(gpr, ls, why);
+    case FN_Q15:   return j218_q15(gpr, ls, why);
+    case FN_HIER:  return j218_hier(gpr, ls, why);
     default:       return j218_q3(gpr, ls, why);
     }
 }
 
 /* ---------------------------------------------------------------------------------- entry, check run, stats */
 static int s_mode = -1;                                    /* PS3_NATIVE_J218 */
+static unsigned s_fnmask = (1u << FN_N) - 1u;              /* PS3_NATIVE_J218_FN: the functions that may run natively, bit = FN_ index (default all) */
 static unsigned long long s_calls;
 static _Thread_local uint8_t* t_ls;                        /* the check run's copy of the store: one a thread */
 static _Thread_local int t_bypass;                         /* the lifted function runs inside a check run */
@@ -923,6 +1392,7 @@ static void stats(unsigned long long n)
                 t->declined[DECL_ARGS] + t->declined[DECL_OVERLAP] + t->declined[DECL_FPCR] + t->declined[DECL_SHORT],
                 t->declined[DECL_ARGS], t->declined[DECL_OVERLAP], t->declined[DECL_FPCR], t->declined[DECL_SHORT], t->groups,
                 t->spec, t->exact);
+        if (f == FN_HIER) fprintf(stderr, ", hazard map %llu", t->map);
         if (s_mode == 2) fprintf(stderr, ", compared %llu, differ %llu (%llu in registers)", t->cmp, t->bad, t->regbad);
     }
     fputc('\n', stderr);
@@ -967,7 +1437,9 @@ static int j218_check(spu_context* ctx, int fn)
         }
         return 1;                                      /* the loop's result (the job's) is what stays */
     }
-    if (!j218_core(fn, ctx->gpr, cp, &why)) { ADD(st->declined[why], 1); return 0; }
+    u128 gn[128];                                          /* the model's registers (it may set some: copy sets r13..r16) */
+    memcpy(gn, ctx->gpr, sizeof gn);
+    if (!j218_core(fn, gn, cp, &why)) { ADD(st->declined[why], 1); return 0; }
     const int32_t si = (int32_t)ctx->image_id;
     const uint32_t r0 = ctx->gpr[0]._u32[0];
     t_bypass = 1;
@@ -983,6 +1455,10 @@ static int j218_check(spu_context* ctx, int fn)
     int reg = -1;
     for (int r = 0; r < 128 && reg < 0; r++)
         if ((r < 2 || r >= 80 || (r == 3 && k_fn[fn].ret)) && memcmp(&ctx->gpr[r], &g[r], 16)) reg = r;
+    for (int k = 0; k < 4 && reg < 0; k++) {               /* the registers the model sets the way the lifted code does */
+        const int r = k_fn[fn].xr[k];
+        if (r && memcmp(&ctx->gpr[r], &gn[r], 16)) reg = r;
+    }
     ADD(st->cmp, 1);
     if (reg >= 0) ADD(st->regbad, 1);
     if (bytes || reg >= 0) {
@@ -1003,11 +1479,13 @@ static int j218_entry(spu_context* ctx, int fn)
     if (__builtin_expect(__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) < 0, 0)) {
         const char* e = getenv("PS3_NATIVE_J218");
         const int m = e && e[0] ? (e[0] == '2' ? 2 : e[0] != '0') : 1;
-        fprintf(stderr, "[j218] native skeletal animation kernels (image %d, %d functions): %s\n", J218_IMAGE, FN_N,
-                m == 2 ? "check run against the lifted code" : m ? "on" : "off");
+        const char* fe = getenv("PS3_NATIVE_J218_FN");
+        if (fe && fe[0]) __atomic_store_n(&s_fnmask, (unsigned)strtoul(fe, 0, 16) & ((1u << FN_N) - 1u), __ATOMIC_RELAXED);
+        fprintf(stderr, "[j218] native skeletal animation kernels (image %d, %d functions, mask 0x%X): %s\n", J218_IMAGE, FN_N,
+                __atomic_load_n(&s_fnmask, __ATOMIC_RELAXED), m == 2 ? "check run against the lifted code" : m ? "on" : "off");
         __atomic_store_n(&s_mode, m, __ATOMIC_RELEASE);
     }
-    if (!s_mode) return 0;
+    if (!s_mode || !((__atomic_load_n(&s_fnmask, __ATOMIC_RELAXED) >> fn) & 1u)) return 0;
     Stat* st = &s_st[fn];
     const unsigned long long n = __atomic_add_fetch(&s_calls, 1, __ATOMIC_RELAXED);
     if (!(n & 0x3FFF)) stats(n);
@@ -1015,6 +1493,9 @@ static int j218_entry(spu_context* ctx, int fn)
 #if SPU_A64_FPCR
     /* the helpers of this TU assume the SPU run's FPCR (RZ + FZ): any other, the lifted code decides */
     if ((spu__fpcr_get() & SPU_FPCR_RZFZ) != SPU_FPCR_RZFZ) { ADD(st->declined[DECL_FPCR], 1); return 0; }
+#endif
+#ifdef J218_TEST_HOOK
+    J218_TEST_HOOK(ctx, fn);                               /* host test only (switch/natives/job218_test): differential fuzz round */
 #endif
     if (s_mode == 2) {
         const int r = j218_check(ctx, fn);
@@ -1032,6 +1513,9 @@ static int j218_entry_q3(spu_context* ctx) { return j218_entry(ctx, FN_Q3); }
 static int j218_entry_xform(spu_context* ctx) { return j218_entry(ctx, FN_XFORM); }
 static int j218_entry_matmul(spu_context* ctx) { return j218_entry(ctx, FN_MATMUL); }
 static int j218_entry_loop(spu_context* ctx) { return j218_entry(ctx, FN_LOOP); }
+static int j218_entry_copy(spu_context* ctx) { return j218_entry(ctx, FN_COPY); }
+static int j218_entry_q15(spu_context* ctx) { return j218_entry(ctx, FN_Q15); }
+static int j218_entry_hier(spu_context* ctx) { return j218_entry(ctx, FN_HIER); }
 
 __attribute__((constructor)) static void j218_register(void)
 {
@@ -1041,4 +1525,13 @@ __attribute__((constructor)) static void j218_register(void)
     spu_native_register(J218_IMAGE, k_fn[FN_XFORM].addr, j218_entry_xform);
     spu_native_register(J218_IMAGE, k_fn[FN_MATMUL].addr, j218_entry_matmul);
     spu_native_register(J218_IMAGE, k_fn[FN_LOOP].addr, j218_entry_loop);
+    spu_native_register(J218_IMAGE, k_fn[FN_COPY].addr, j218_entry_copy);
+    spu_native_register(J218_IMAGE, k_fn[FN_Q15].addr, j218_entry_q15);
+    spu_native_register(J218_IMAGE, k_fn[FN_HIER].addr, j218_entry_hier);
+}
+
+/* the stats line at the end of a run too (a check run on a host: its counts are what the test reads) */
+__attribute__((destructor)) static void j218_at_exit(void)
+{
+    if (s_mode == 2 || (s_mode > 0 && getenv("PS3_NATIVE_J218_STATS"))) stats(__atomic_load_n(&s_calls, __ATOMIC_RELAXED));
 }

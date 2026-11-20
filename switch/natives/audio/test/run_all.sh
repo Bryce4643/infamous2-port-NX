@@ -33,6 +33,7 @@ for san in plain san; do
     step gain_$san       0 env OUT="$OUT/gain_$san"     bash "$HERE/run_test_gain.sh"   $n 15 $san
     step allpass_$san    0 env OUT="$OUT/ap_$san"       bash "$HERE/run_test_allpass.sh" $n 16 $san
     step tabmul_$san     0 env OUT="$OUT/tm_$san"       bash "$HERE/run_test_tabmul.sh"  $n 17 $san
+    step dec_$san        0 env OUT="$OUT/dec_$san"      bash "$HERE/run_test_dec.sh"     $n 18 $san
 done
 step fdn_check       0 env OUT="$OUT/fdn_chk"  bash "$HERE/run_test.sh"         $NS 21 plain check
 step bq_check        0 env OUT="$OUT/bq_chk"   bash "$HERE/run_test_bq.sh"      $NS 22 plain 1
@@ -40,6 +41,7 @@ step flt4_check      0 env OUT="$OUT/flt4_chk" bash "$HERE/run_test_flt4.sh"    
 step gain_check      0 env OUT="$OUT/gain_chk" bash "$HERE/run_test_gain.sh"    $NS 24 plain 1
 step allpass_check   0 env OUT="$OUT/ap_chk"   bash "$HERE/run_test_allpass.sh" $NS 25 plain 1
 step tabmul_check    0 env OUT="$OUT/tm_chk"   bash "$HERE/run_test_tabmul.sh"  $NS 26 plain 1
+step dec_check       0 env OUT="$OUT/dec_chk"  bash "$HERE/run_test_dec.sh"     $NS 27 plain 1
 # negative controls: each must FAIL
 step fdn_matcher     1 env MUTATE_MATCHER=1 OUT="$OUT/fdn_mm"  bash "$HERE/run_test.sh"         500 5 plain
 step bq_matcher      1 env MUTATE_MATCHER=1 OUT="$OUT/bq_mm"   bash "$HERE/run_test_bq.sh"      500 5 plain
@@ -47,6 +49,7 @@ step flt4_matcher    1 env MUTATE_MATCHER=1 OUT="$OUT/flt4_mm" bash "$HERE/run_t
 step gain_matcher    1 env MUTATE_MATCHER=1 OUT="$OUT/gain_mm" bash "$HERE/run_test_gain.sh"    500 5 plain
 step allpass_matcher 1 env MUTATE_MATCHER=1 OUT="$OUT/ap_mm"   bash "$HERE/run_test_allpass.sh" 500 5 plain
 step tabmul_matcher  1 env MUTATE_MATCHER=1 OUT="$OUT/tm_mm"   bash "$HERE/run_test_tabmul.sh"  500 5 plain
+step dec_matcher     1 env MUTATE_MATCHER=1 OUT="$OUT/dec_mm"  bash "$HERE/run_test_dec.sh"     300 5 plain
 for m in 1 2 3 4; do step fdn_mut$m 1 env MUTATE=$m OUT="$OUT/fdn_m$m" bash "$HERE/run_test.sh" 2500 5 plain; done
 step fdn_neon_mut3   1 env MUTATE=3 NEON=1 OUT="$OUT/fdnn_m3" bash "$HERE/run_test.sh" 2000 5 plain
 for m in 1 2 3; do step bq_mut$m 1 env MUTATE=$m OUT="$OUT/bq_m$m" bash "$HERE/run_test_bq.sh" 2500 5 plain; done
@@ -54,5 +57,6 @@ for m in 1 2 3 4; do step flt4_mut$m 1 env MUTATE=$m OUT="$OUT/flt4_m$m" bash "$
 for m in 1 2 3; do step gain_mut$m 1 env MUTATE=$m OUT="$OUT/gain_m$m" bash "$HERE/run_test_gain.sh" 2500 5 plain; done
 for m in 1 2 3 4; do step allpass_mut$m 1 env MUTATE=$m OUT="$OUT/ap_m$m" bash "$HERE/run_test_allpass.sh" 2500 5 plain; done
 for m in 1 2 3 4; do step tabmul_mut$m 1 env MUTATE=$m OUT="$OUT/tm_m$m" bash "$HERE/run_test_tabmul.sh" 2500 5 plain; done
+for m in 1 2 3 4 5 6; do step dec_mut$m 1 env MUTATE=$m OUT="$OUT/dec_m$m" bash "$HERE/run_test_dec.sh" 1500 5 plain; done
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "SOMETHING FAILED"
 exit $fail

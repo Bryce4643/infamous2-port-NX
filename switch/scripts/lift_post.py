@@ -67,7 +67,8 @@ for mode, module, image, what in (
         ("flt4", "relocmod_008f4300", 312, "the four-state filter, function 0x30 (aud_flt4_native.c)"),
         ("gain", "relocmod_00905b00", 318, "the channel gain curve, the float block at loc_00001328 of function 0x30 (aud_gain_native.c)"),
         ("allpass", "relocmod_0090ce80", 322, "the two all-pass loops of the reverb at loc_00003428 / loc_00003278 of function 0x16D8 (aud_allpass_native.c)"),
-        ("tabmul", "relocmod_008f7300", 314, "the table-gain loop at loc_00002568 of function 0x2320 (aud_tabmul_native.c)")):
+        ("tabmul", "relocmod_008f7300", 314, "the table-gain loop at loc_00002568 of function 0x2320 (aud_tabmul_native.c)"),
+        ("dec", "relocmod_008f7300", 314, "the IMDCT / FFT function 0x3650, whole (aud_dec_native.c, gen/aud_dec_3650.inc by funcgen.py)")):
     if "spu_begin_image(%d); %s_spu_recomp_register();" % (image, module) not in reg:
         sys.exit("FAIL: %s is not image %d any more (the *_IMAGE of switch/natives/audio/ for %s)" % (module, image, what))
     r = subprocess.run([sys.executable, "-I", patcher, mode, os.path.join(spu, module, "spu_recomp.c")])

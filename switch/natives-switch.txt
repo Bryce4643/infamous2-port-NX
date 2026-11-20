@@ -51,9 +51,12 @@ jobmod_87c8e5f63136_e2f28 0x701C:0x6F74
 # two quadwords linearly; 0x17280 the same weights over one float a joint; 0x1C510 unpacks bit-packed rotation quaternions
 # (three stored components, the fourth rebuilt); 0x17780 builds each joint's 3x4 matrix from rotation, translation and
 # scale; 0x18B80 multiplies two arrays of 3x4 matrices; 0x5814 is the loop of the skeleton function that applies a 4x4
-# transform to every joint matrix (the job goes on at 0x5928). PS3_NATIVE_J218=0 in env.txt turns all off, =2 is a
-# check run against the lifted code.
-jobmod_ab654d30fd90_efe70 0x16320 0x17280 0x1C510 0x17780 0x18B80 0x5814:0x5928
+# transform to every joint matrix (the job goes on at 0x5928); 0x13FC0 copies N quadwords (the pose copy: whole 48-byte joints);
+# 0x1A570 unpacks 15-bit smallest-three quaternions (6 bytes each) into the joints their slots name; 0x179C0 is the hierarchy pass
+# (world joints from local joints and parents, one skeleton level; with its software pipeline 0x17F1C / 0x17DB8 and its short loop
+# 0x18320 it was 1.8% of the busy worker samples lifted, run98 village). PS3_NATIVE_J218=0 in
+# env.txt turns all off, =2 is a check run against the lifted code.
+jobmod_ab654d30fd90_efe70 0x16320 0x17280 0x1C510 0x17780 0x18B80 0x5814:0x5928 0x13FC0 0x1A570 0x179C0
 #
 # image 201 (jobmod_14e77a6441c8_e6ce0): the job's sort, 0x6D28 (switch/natives/job201_native.c, written for this port): a
 # recursive quicksort of 36-byte records by squared distance from a point, the farthest first, with the partition 0x5DF8

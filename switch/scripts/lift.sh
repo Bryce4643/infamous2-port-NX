@@ -37,12 +37,13 @@ fi
 # The native SPU rewrites as TUs of their own, built like the lifted SPU TUs (the port's CMake globs spu/*/spu_recomp.c).
 # job210, job208, job209, job211, job218, job201 and job212 are Switch-only (switch/natives): the PC build compiles every natives/spu/*.c on its own.
 # aud_*_native.c (switch/natives/audio) are the audio SPURS group's natives: the reverb loop (relocmod_0090ce80), the biquad bank (00907980), the
-# four-state filter (008f4300), the channel gain curve (00905b00), the reverb's all-pass loops (0090ce80) and a table-gain loop (008f7300); lift_post.py puts their hooks into the lifted modules (switch/natives/audio/patch_lifted.py).
+# four-state filter (008f4300), the channel gain curve (00905b00), the reverb's all-pass loops (0090ce80), a table-gain loop (008f7300) and the decoder's whole IMDCT / FFT function 0x3650 (008f7300, aud_dec_native.c);
+# lift_post.py puts their hooks into the lifted modules (switch/natives/audio/patch_lifted.py).
 for f in natives/spu/job204_native.c natives/spu/edge223_native.c natives/spu/job216_bsp_native.c \
          switch/natives/job210_native.c switch/natives/job208_native.c switch/natives/job209_native.c \
          switch/natives/job211_native.c switch/natives/job218_native.c switch/natives/job201_native.c \
          switch/natives/job212_native.c switch/natives/job217_native.c switch/natives/job213_220_native.c switch/natives/audio/aud_fdn_native.c switch/natives/audio/aud_biquad_native.c \
-         switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c; do
+         switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c switch/natives/audio/aud_dec_native.c; do
     W="$P/spu/zz_native_$(basename "$f" .c)"
     mkdir -p "$W"
     printf '%s\n' '/* native SPU rewrite, built like the lifted SPU TUs */' "#include \"$R/$f\"" > "$W/spu_recomp.c"
