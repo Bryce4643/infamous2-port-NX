@@ -24,6 +24,9 @@ if [ ! -f "$B/build.ninja" ]; then
         "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG" > "$B/configure.log" 2>&1 \
         || { echo "== FAILED: configure (see work/build-switch/configure.log)"; exit 1; }
 fi
+# EL0-forbidden system registers (runs 95/96: an audio native's cntvct_el0 read hung the console; x86 tests cannot see it).
+python3 -I "$R/switch/tools/check_sysregs.py" "$R/switch/natives" "$R/switch/horizon" "$R/natives/spu" "$R/engine/runtime" "$R/engine/libs" \
+    || { echo "== FAILED: forbidden system-register access (switch/tools/check_sysregs.py)"; exit 1; }
 echo "== compiling (log: work/build-switch/build.log; the first build takes a long while)"
 ninja -C "$B" -j "${1:-4}" -k 0 > "$B/build.log" 2>&1
 rc=$?
