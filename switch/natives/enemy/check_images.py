@@ -23,6 +23,8 @@ ROWS = [
     ("jobmod_ab654d30fd90_efe70", "switch/natives/job218_native.c", "J218_IMAGE"),
     ("jobmod_14e77a6441c8_e6ce0", "switch/natives/job201_native.c", "J201_IMAGE"),
     ("jobmod_a8878f357356_e58a0", "switch/natives/job217_native.c", "J217_IMAGE"),
+    ("jobmod_8fd02a060da4_ef430", "switch/natives/job213_220_native.c", "J213_IMAGE"),
+    ("jobmod_cbb4b5c85d75_e59f8", "switch/natives/job213_220_native.c", "J220_IMAGE"),
 ]
 # job212 registers two rows { image, addr }: 212 at 0x701C (jobmod_87c8e5f63136_e2f28) and 210 at 0x698C (jobmod_867e5d2348b3_e2898)
 JOB212 = ("switch/natives/job212_native.c", {"jobmod_87c8e5f63136_e2f28": 212, "jobmod_867e5d2348b3_e2898": 210})

@@ -87,3 +87,11 @@ r = subprocess.run([sys.executable, "-I", os.path.join(_enemy, "check_images.py"
                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."), spu])
 if r.returncode:
     sys.exit("FAIL: a native's image id is not the one the lift gives its module (switch/natives/enemy/check_images.py)")
+
+# The collision-query cull fast-forward (switch/natives/job213_220_native.c, jobmod_8fd02a060da4_ef430 = image 213 and jobmod_cbb4b5c85d75_e59f8 = image 220): its hook is
+# a label inside the tree-walk function, so it is put in by text (patch_cull.py: checks the loop's shape and text, proves with liveness.py that the skipped iterations
+# write nothing live but r81 (r80 at the loop's exit label, r80 and r81 at the hit path's), puts the hook after the loop head's label and the check twin at the end
+# of the module). Idempotent; stops on text it does not know. PS3_NATIVE_J213 / PS3_NATIVE_J220 = 0 / 2 and PS3_NATIVE_COL_JUMP = 0 are the run-time switches.
+r = subprocess.run([sys.executable, "-I", os.path.join(_enemy, "patch_cull.py"), spu])
+if r.returncode:
+    sys.exit("FAIL: the cull fast-forward hooks (switch/natives/enemy/patch_cull.py)")

@@ -3110,6 +3110,11 @@ static int spu_image_is_reloc(int image_id)
 static struct { int image_id; uint32_t addr; int (*fn)(spu_context*); unsigned calls, ran, misses; } s_native[SPU_NATIVE_MAX];
 static int s_native_n, s_native_on = -1;
 SPU_THREAD_LOCAL unsigned g_spu_native_ran;
+enum { SPU_NATIVE_BUCKETS = 64 };   /* power of two */
+_Static_assert(SPU_NATIVE_MAX <= 127, "int8_t chain links");
+static int8_t s_native_head[SPU_NATIVE_BUCKETS] = { [0 ... SPU_NATIVE_BUCKETS - 1] = -1 };
+static int8_t s_native_next[SPU_NATIVE_MAX];
+static inline unsigned spu_native_bucket(uint32_t addr) { return ((addr >> 2) ^ (addr >> 9)) & (SPU_NATIVE_BUCKETS - 1); }
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*))
 {
     if (s_native_n >= SPU_NATIVE_MAX || !fn) {
@@ -3120,6 +3125,13 @@ int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*))
     s_native[s_native_n].image_id = image_id;
     s_native[s_native_n].addr = addr;
     s_native[s_native_n].fn = fn;
+    {   /* hz-0.132: entries chained per address bucket, in registration order (spu_native_entry walks only its
+         * address's chain instead of the whole table: ~100 instructions per call at 45 entries). */
+        const unsigned b = spu_native_bucket(addr);
+        s_native_next[s_native_n] = -1;
+        if (s_native_head[b] < 0) s_native_head[b] = (int8_t)s_native_n;
+        else { int t = s_native_head[b]; while (s_native_next[t] >= 0) t = s_native_next[t]; s_native_next[t] = (int8_t)s_native_n; }
+    }
     s_native_n++;
     return 0;
 }
@@ -3153,7 +3165,7 @@ int spu_native_entry(spu_context* ctx, uint32_t addr)
     }
     if (!s_native_on) return 0;
     int first_addr = -1;
-    for (int i = 0; i < s_native_n; i++) {
+    for (int i = s_native_head[spu_native_bucket(addr)]; i >= 0; i = s_native_next[i]) {
         if (s_native[i].addr != addr) continue;
         if (first_addr < 0) first_addr = i;
         if (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id ||

@@ -41,7 +41,7 @@ fi
 for f in natives/spu/job204_native.c natives/spu/edge223_native.c natives/spu/job216_bsp_native.c \
          switch/natives/job210_native.c switch/natives/job208_native.c switch/natives/job209_native.c \
          switch/natives/job211_native.c switch/natives/job218_native.c switch/natives/job201_native.c \
-         switch/natives/job212_native.c switch/natives/job217_native.c switch/natives/audio/aud_fdn_native.c switch/natives/audio/aud_biquad_native.c \
+         switch/natives/job212_native.c switch/natives/job217_native.c switch/natives/job213_220_native.c switch/natives/audio/aud_fdn_native.c switch/natives/audio/aud_biquad_native.c \
          switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c; do
     W="$P/spu/zz_native_$(basename "$f" .c)"
     mkdir -p "$W"

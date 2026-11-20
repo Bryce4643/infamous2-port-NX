@@ -68,6 +68,11 @@ jobmod_14e77a6441c8_e6ce0 0x6D28
 # quads lifted; the native does the same in closed form. PS3_NATIVE_J217=0 in env.txt turns it off, =2 is a check run.
 jobmod_a8878f357356_e58a0 0x9A78
 #
+# images 213 (jobmod_8fd02a060da4_ef430) and 220 (jobmod_cbb4b5c85d75_e59f8), the collision-query library compiled twice: the culling loop of the tree walk
+# (0x103B8 / 0x6C64) is fast-forwarded by switch/natives/job213_220_native.c. Its hook is the loop head's label INSIDE the walk (0x105B8 / 0x6DA0), so it is not
+# a function start and no line of this file names it: switch/scripts/lift_post.py -> switch/natives/enemy/patch_cull.py puts it (and the check twin) in.
+# PS3_NATIVE_J213=0 / PS3_NATIVE_J220=0 in env.txt turn each module's off, =2 is a check run against the lifted loop.
+#
 # The audio SPURS group's relocatable modules are hooked by text, not by this file (the lifter's hook is at a function start of
 # the unmerged lift; the reverb loop sits inside a merged body): switch/scripts/lift_post.py -> switch/natives/audio/
 # patch_lifted.py puts the entries in, switch/natives/audio/*.c are the natives. relocmod_0090ce80 (image 322): the 4-sample

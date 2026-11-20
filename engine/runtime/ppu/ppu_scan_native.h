@@ -71,11 +71,10 @@ enum { D_STACK = 0, D_ALIAS, D_COUNT0, D_VIRT, D_DONE, ND };
 static const char* const kWhy[ND] = { "stack", "alias", "count0", "virtual", "done" };
 
 /* counters: plain relaxed load + store (no read-modify-write: no ldxr loop on arm64; a lost count is harmless) */
-static uint64_t g_calls[NF], g_native[NF], g_decl[NF][ND];
-static uint64_t g_abf8_early, g_abf8_done, g_abf8_wait;       /* ABF8 outcomes, every evaluation (also the inlined ones) */
+static uint64_t g_calls[NF], g_decl[NF][ND];                  /* native = calls - declines (29A8EC: every call) */
+static uint64_t g_abf8_out[3];                                /* the row check of a hooked call: stale token, done, still running */
 static uint64_t g_drain_idle_calls, g_drain_idle_passes, g_drain_idle_sleeps, g_drain_nodes;
 static uint32_t g_first;                                      /* bit per function: its first-call line is out */
-static uint32_t g_tick;
 static unsigned long long g_t0_us, g_next_us, g_log_us = 10000000ull;
 static uint32_t g_enabled_mask, g_idle_sleep_us, g_idle_spin = 64;
 
@@ -112,11 +111,9 @@ static inline int toc_folded(uint64_t r2, int k) { return r2 == PPU_TOC_BASE && 
  * which only notifies lines an SPU has reserved); anything else store by store through the accessor.
  * Precondition: every [ea, ea + 8) is inside the gate range (the caller tested the whole frame). */
 template <int N>
-static inline void st_run(const ppu_mm& m, const uint32_t (&ea)[N], const uint64_t (&v)[N])
-{
-    uint32_t lo = ea[0], hi = ea[0];
-    for (int i = 1; i < N; i++) { lo = ea[i] < lo ? ea[i] : lo; hi = ea[i] > hi ? ea[i] : hi; }
-    if (PPSN_LIKELY((lo >> 12) == ((hi + 7u) >> 12) && vm_pm_fast(lo))) {
+static inline void st_run(const ppu_mm& m, const uint32_t (&ea)[N], const uint64_t (&v)[N], uint32_t lo, uint32_t hi)
+{   /* lo / hi: the lowest and the highest slot of the run */
+    if (PPSN_LIKELY(((lo ^ (hi + 7u)) >> 12) == 0 && vm_pm_fast(lo))) {
         for (int i = 0; i < N; i++) VM_MM_ST(uint64_t, &m, ea[i], __builtin_bswap64(v[i]));
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (PPSN_UNLIKELY(!vm_pm_fast(lo))) for (int i = 0; i < N; i++) ppu_store_pm_recheck(ea[i], 8);
@@ -135,7 +132,7 @@ struct Row {
 };
 
 /* The lifted function's reads, in its order, and its result registers.  obj = r3, tok = r4 (full 64 bits). */
-static inline void abf8_eval(const ppu_mm& m, uint64_t obj, uint64_t tok, Row& o)
+static inline __attribute__((always_inline)) void abf8_eval(const ppu_mm& m, uint64_t obj, uint64_t tok, Row& o)
 {
     const uint32_t g0 = rd8(m, obj + 0xB8);
     const uint32_t gt = rd8(m, tok + 1);
@@ -172,7 +169,6 @@ static inline void abf8_eval(const ppu_mm& m, uint64_t obj, uint64_t tok, Row& o
     }
     o.result = fin >= ticket ? 1u : 0u;
     o.r4 = row_ea; o.r5 = ticket; o.r9 = r9;
-    if (o.result) bump(g_abf8_done); else bump(g_abf8_wait);
 }
 
 /* the registers func_0038ABF8's two exits write back (r1 is unchanged: the frame is popped) */
@@ -183,7 +179,8 @@ static inline void abf8_commit(ppu_context* ctx, const Row& o, uint64_t tok)
 }
 
 static void first_call(int f, const ppu_context* ctx);
-static void tick(void);
+static inline void tick(int f);
+static inline uint64_t native_of(int f);
 static inline void decline(ppu_context* ctx, ppu_hook_body body, int f, int why)
 {
     bump(g_decl[f][why]);
@@ -198,14 +195,13 @@ static void hook_abf8(ppu_context* ctx, ppu_hook_body body)
     const uint64_t r1 = ctx->gpr[1];
     const uint32_t fc = (uint32_t)(r1 - 0x80u);
     if (PPSN_UNLIKELY(!in(m, fc, 0x98))) { decline(ctx, body, F_ABF8, D_STACK); return; }
-    { const uint32_t ea[2] = { fc, fc + 0x90u }; const uint64_t v[2] = { r1, ctx->lr }; st_run<2>(m, ea, v); }
+    { const uint32_t ea[2] = { fc, fc + 0x90u }; const uint64_t v[2] = { r1, ctx->lr }; st_run<2>(m, ea, v, fc, fc + 0x90u); }
     const uint64_t tok = ctx->gpr[4];
     Row o;
     abf8_eval(m, ctx->gpr[3], tok, o);
-    if (o.early) bump(g_abf8_early);
     abf8_commit(ctx, o, tok);
-    bump(g_native[F_ABF8]);
-    tick();
+    bump(g_abf8_out[o.early ? 0 : o.result ? 1 : 2]);
+    tick(F_ABF8);
 }
 
 /* ---- func_00032F24 ------------------------------------------------------------------------------------------------ */
@@ -233,10 +229,10 @@ static void hook_32f24(ppu_context* ctx, ppu_hook_body body)
     if (idx == -1) {                                             /* no token: done */
         const uint32_t ea[5] = { fb, fb + 0xA0u, fb + 0x78u, fb + 0x80u, fb + 0x88u };
         const uint64_t v[5] = { r1, ctx->lr, ctx->gpr[29], ctx->gpr[30], ctx->gpr[31] };
-        st_run<5>(m, ea, v);
+        st_run<5>(m, ea, v, fb, fb + 0xA0u);
         wr8(m, r3 + 0x66C, 0);
         ctx->gpr[3] = 2; ctx->gpr[4] = r4;
-        bump(g_native[F_32F24]); tick();
+        tick(F_32F24);
         return;
     }
     if (!toc_folded(r2, 34)) {                                   /* the TOC entry is a load: it must not meet the frame */
@@ -249,14 +245,14 @@ static void hook_32f24(ppu_context* ctx, ppu_hook_body body)
     {
         const uint32_t ea[7] = { fb, fb + 0xA0u, fb + 0x78u, fb + 0x80u, fb + 0x88u, fb - 0x80u, fb + 0x10u };
         const uint64_t v[7] = { r1, ctx->lr, ctx->gpr[29], ctx->gpr[30], ctx->gpr[31], (uint64_t)(r1 - 0x90u), 0x00032FFCull };
-        st_run<7>(m, ea, v);
+        st_run<7>(m, ea, v, fb - 0x80u, fb + 0xA0u);
     }
     Row o;
     abf8_eval(m, obj2, r4, o);
-    if (o.early) bump(g_abf8_early);
+    bump(g_abf8_out[o.early ? 0 : o.result ? 1 : 2]);
     abf8_commit(ctx, o, r4);
     if (o.result) { wr8(m, r3 + 0x66C, 0); ctx->gpr[3] = 2; } else ctx->gpr[3] = 1;   /* r4 stays what func_0038ABF8 left: its r4 is reloaded after the call */
-    bump(g_native[F_32F24]); tick();
+    tick(F_32F24);
 }
 
 /* ---- func_00323D8C ------------------------------------------------------------------------------------------------ */
@@ -295,15 +291,15 @@ static void hook_323d8c(ppu_context* ctx, ppu_hook_body body)
         const uint64_t v[13] = { r1, ctx->gpr[27], ctx->lr, ctx->gpr[28], ctx->gpr[31], ctx->gpr[29],
                                  (uint64_t)(r1 - 0xA0u), 0x00323E28ull, ctx->gpr[29], ctx->gpr[30], r3,
                                  (uint64_t)(r1 - 0xA0u - 0x90u), 0x00032FFCull };
-        st_run<13>(m, ea, v);
+        st_run<13>(m, ea, v, fc, fa + 0xB0u);
     }
     Row o;
     abf8_eval(m, obj2, r4, o);
-    if (o.early) bump(g_abf8_early);
     if (o.result) { decline(ctx, body, F_323D8C, D_DONE); return; }   /* 2 = done: the completion calls are the lifted body's */
     abf8_commit(ctx, o, r4);
     ctx->gpr[3] = 1;                                                  /* r4: func_0038ABF8's, which func_00032F24 passes on */
-    bump(g_native[F_323D8C]); tick();
+    bump(g_abf8_out[o.early ? 0 : 2]);
+    tick(F_323D8C);
 }
 
 /* ---- func_0029A8EC ------------------------------------------------------------------------------------------------ */
@@ -330,7 +326,6 @@ static void idle_scan(ppu_context* ctx)
             if (idx == -1) { ready = true; break; }
             Row o;
             abf8_eval(m, slot_to_object(tab, idx), tok, o);
-            if (o.early) bump(g_abf8_early);
             nodes++;
             if (o.result) { ready = true; break; }
             node = rd32(m, (uint32_t)(node + 0x20u));
@@ -355,8 +350,7 @@ static void hook_29a8ec(ppu_context* ctx, ppu_hook_body body)
     if (PPSN_UNLIKELY(!(g_first & 8u))) first_call(F_29A8EC, ctx);
     bump(g_calls[F_29A8EC]);
     idle_scan(ctx);
-    bump(g_native[F_29A8EC]);
-    tick();
+    tick(F_29A8EC);
     ppu_hook_call(ctx, body);
 }
 
@@ -386,18 +380,24 @@ static void report(int force)
     if (!p) snprintf(d, sizeof d, " none");
     fprintf(stderr, "[scan-native] t=%llus abf8 %llu native (early %llu, done %llu, wait %llu) | 32f24 %llu of %llu | 323d8c %llu of %llu | "
             "29a8ec %llu calls, idle %llu passes in %llu calls, %llu nodes, %llu sleeps | declined:%s\n",
-            (now - g_t0_us) / 1000000ull, (unsigned long long)ld(g_native[F_ABF8]), (unsigned long long)ld(g_abf8_early),
-            (unsigned long long)ld(g_abf8_done), (unsigned long long)ld(g_abf8_wait),
-            (unsigned long long)ld(g_native[F_32F24]), (unsigned long long)ld(g_calls[F_32F24]),
-            (unsigned long long)ld(g_native[F_323D8C]), (unsigned long long)ld(g_calls[F_323D8C]),
+            (now - g_t0_us) / 1000000ull, (unsigned long long)native_of(F_ABF8), (unsigned long long)ld(g_abf8_out[0]),
+            (unsigned long long)ld(g_abf8_out[1]), (unsigned long long)ld(g_abf8_out[2]),
+            (unsigned long long)native_of(F_32F24), (unsigned long long)ld(g_calls[F_32F24]),
+            (unsigned long long)native_of(F_323D8C), (unsigned long long)ld(g_calls[F_323D8C]),
             (unsigned long long)ld(g_calls[F_29A8EC]), (unsigned long long)ld(g_drain_idle_passes),
             (unsigned long long)ld(g_drain_idle_calls), (unsigned long long)ld(g_drain_nodes),
             (unsigned long long)ld(g_drain_idle_sleeps), d);
 }
 
-static void tick(void)
+static inline void tick(int f)
 {
-    if (PPSN_UNLIKELY((++g_tick & 0x3FFFu) == 0)) report(0);
+    if (PPSN_UNLIKELY((ld(g_calls[f]) & 0x3FFFu) == 0)) report(0);
+}
+static inline uint64_t native_of(int f)
+{
+    uint64_t d = 0;
+    if (f != F_29A8EC) for (int w = 0; w < ND; w++) d += ld(g_decl[f][w]);
+    return ld(g_calls[f]) - d;
 }
 
 } /* namespace ppsn */
@@ -434,8 +434,8 @@ extern "C" void ppu_scan_native_stats(uint64_t out[48])
 {
     using namespace ppsn;
     memset(out, 0, 48 * sizeof(uint64_t));
-    for (int f = 0; f < NF; f++) { out[f] = ld(g_calls[f]); out[4 + f] = ld(g_native[f]); for (int w = 0; w < ND; w++) out[8 + f * 5 + w] = ld(g_decl[f][w]); }
-    out[28] = ld(g_abf8_early); out[29] = ld(g_abf8_done); out[30] = ld(g_abf8_wait);
+    for (int f = 0; f < NF; f++) { out[f] = ld(g_calls[f]); out[4 + f] = native_of(f); for (int w = 0; w < ND; w++) out[8 + f * 5 + w] = ld(g_decl[f][w]); }
+    out[28] = ld(g_abf8_out[0]); out[29] = ld(g_abf8_out[1]); out[30] = ld(g_abf8_out[2]);
     out[31] = ld(g_drain_idle_calls); out[32] = ld(g_drain_idle_passes); out[33] = ld(g_drain_idle_sleeps); out[34] = ld(g_drain_nodes);
 }
 extern "C" void ppu_scan_native_report(void) { ppsn::report(1); }
