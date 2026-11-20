@@ -16,6 +16,17 @@ jobs="${JOBS:-$(( $(nproc) / 2 ))}"; [ "$jobs" -gt 8 ] && jobs=8; [ "$jobs" -lt 
 export PORT_LLVM="$R/tools-cache/llvm" PORT_SDL2_DIR="$R/deps/sdl2-cmake" PORT_JOBS="$jobs" PORT_LIFT_JOBS="$jobs"
 export PORT_DIR="$P" PORT_SPU_NATIVES_FILE="$R/switch/natives-switch.txt"
 export PPU_VMX_SSE=0 PPU_VMX_FAST=0 PPU_VMX_CLEAN=0 PPU_VMX_INT=0 PPU_FP_SINGLE=0 PPU_FP_CVT=0
+# ppu-gate (2026-11-19, run91: the main thread's lifted code is 89% of its busy samples, and a third of a small hot
+# function's instructions were the entry copy of the memory gates, six GOT-indirect globals and their arithmetic):
+# PPU_MM_GATE=1 reads one runtime-published 16-byte gate instead and tests the load range with one compare
+# (runtime/ppu/ppu_mm_gate.h, ppu_run -> ppu_mm_gate_refresh); PPU_VM_RUNS_LOADS=1 tests the range once for a run
+# of loads off one register (not the TOC's). Either =0 in the environment = the old lift.
+export PPU_MM_GATE="${PPU_MM_GATE:-1}" PPU_VM_RUNS_LOADS="${PPU_VM_RUNS_LOADS:-1}"
+# ppu-scan (2026-11-20): hook slots for the main thread's job-status scan (func_0038ABF8, 00032F24, 00323D8C, 0029A8EC;
+# switch/hooks-switch.txt) next to the cheats' own. The natives are runtime/ppu/ppu_scan_native.h, run-time switch
+# PS3_MAIN_SCAN_NATIVE. PPU_HOOK_FILE_EXTRA= (set and empty) = a lift without them. The list is NOT part of the lift's
+# fingerprint (tools/rebuild.py): after editing it lift with --only ppu.
+export PPU_HOOK_FILE_EXTRA="${PPU_HOOK_FILE_EXTRA-$R/switch/hooks-switch.txt}"
 cd "$R"
 if [ "${1:-}" != "post-only" ]; then
     mkdir -p "$R/work/logs"
@@ -25,10 +36,13 @@ if [ "${1:-}" != "post-only" ]; then
 fi
 # The native SPU rewrites as TUs of their own, built like the lifted SPU TUs (the port's CMake globs spu/*/spu_recomp.c).
 # job210, job208, job209, job211, job218, job201 and job212 are Switch-only (switch/natives): the PC build compiles every natives/spu/*.c on its own.
+# aud_*_native.c (switch/natives/audio) are the audio SPURS group's natives: the reverb loop (relocmod_0090ce80), the biquad bank (00907980), the
+# four-state filter (008f4300), the channel gain curve (00905b00), the reverb's all-pass loops (0090ce80) and a table-gain loop (008f7300); lift_post.py puts their hooks into the lifted modules (switch/natives/audio/patch_lifted.py).
 for f in natives/spu/job204_native.c natives/spu/edge223_native.c natives/spu/job216_bsp_native.c \
          switch/natives/job210_native.c switch/natives/job208_native.c switch/natives/job209_native.c \
          switch/natives/job211_native.c switch/natives/job218_native.c switch/natives/job201_native.c \
-         switch/natives/job212_native.c; do
+         switch/natives/job212_native.c switch/natives/job217_native.c switch/natives/audio/aud_fdn_native.c switch/natives/audio/aud_biquad_native.c \
+         switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c; do
     W="$P/spu/zz_native_$(basename "$f" .c)"
     mkdir -p "$W"
     printf '%s\n' '/* native SPU rewrite, built like the lifted SPU TUs */' "#include \"$R/$f\"" > "$W/spu_recomp.c"

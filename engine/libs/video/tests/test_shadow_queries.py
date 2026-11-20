@@ -13,6 +13,8 @@ for name in ("vk_create_host_buffer", "vk_destroy_idle_buffer"):
     assert match
     source = match[0] + "\n" + source
 aliases = "\n".join("#define p" + entry + " " + entry for entry in sorted(set(re.findall(r"p(vk[A-Z]\w+)\(", source))))
+aliases = aliases.replace("#define pvkCmdCopyQueryPoolResults vkCmdCopyQueryPoolResults",
+                          "#define pvkCmdCopyQueryPoolResults fixture_copy_queries")
 setup = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -22,6 +24,13 @@ setup = r"""
 #include <time.h>
 #include <vulkan/vulkan.h>
 typedef uint32_t u32;
+static int wait_for_copy;
+static void fixture_copy_queries(VkCommandBuffer cmd,VkQueryPool pool,uint32_t first,uint32_t count,
+                                 VkBuffer buf,VkDeviceSize offset,VkDeviceSize stride,VkQueryResultFlags flags) {
+    assert((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) && !(flags & VK_QUERY_RESULT_WAIT_BIT));
+    vkCmdCopyQueryPoolResults(cmd,pool,first,count,buf,offset,stride,
+                             wait_for_copy ? flags | VK_QUERY_RESULT_WAIT_BIT : flags);
+}
 typedef struct { VkBuffer buf; VkDeviceMemory mem; void *ptr; VkDeviceSize size; int coherent; } vk_buffer;
 static struct { VkDevice device; VkPhysicalDevice phys; VkCommandBuffer cmd; unsigned timestamp_bits; } s_vk;
 static unsigned s_fif_cur;
@@ -71,6 +80,9 @@ int main(void) {
     assert(!vk_create_host_buffer(&scratch,1<<20,VK_BUFFER_USAGE_TRANSFER_DST_BIT));
     for (unsigned slot=0;slot<2;++slot) CHECK(vkCreateFence(s_vk.device,&fi,NULL,&fence[slot]));
     for (unsigned round=0;round<2;++round) {
+        /* Ordinary copies may precede timestamp availability. Exercise the complete
+         * copy comparison deterministically on the second frame-slot rotation. */
+        wait_for_copy = round == 1;
         for (s_fif_cur=0;s_fif_cur<2;++s_fif_cur) {
             s_vk.cmd=cmd[s_fif_cur];
             CHECK(vkResetCommandBuffer(s_vk.cmd,0));
@@ -94,7 +106,10 @@ int main(void) {
             uint64_t stamp[6];
             CHECK(vkGetQueryPoolResults(s_vk.device,slot->pool,0,slot->count,sizeof stamp,stamp,8,VK_QUERY_RESULT_64_BIT));
             const uint64_t *copied=slot->readback.ptr;
-            for(unsigned i=0;i<slot->count;++i) assert(copied[i*2+1] && copied[i*2]==stamp[i]);
+            for(unsigned i=0;i<slot->count;++i) {
+                if (wait_for_copy) assert(copied[i*2+1]);
+                if (copied[i*2+1]) assert(copied[i*2]==stamp[i]);
+            }
             vk_shadow_query_collect();
             assert(!slot->count);
             CHECK(vkResetFences(s_vk.device,1,&fence[s_fif_cur]));

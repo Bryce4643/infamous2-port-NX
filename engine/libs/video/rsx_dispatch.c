@@ -1074,6 +1074,24 @@ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out
     out->depth     = sz1 >> 20;
 }
 
+#if defined(HZ_RENDERER_PROFILE_USE) && defined(__clang__)
+/* The dock-to-tower profile predates this function. */
+__attribute__((no_profile_instrument_function))
+#endif
+int rsx_dsp_refresh_texture_slot(const rsx_dispatch* rsx, u32 unit,
+                                 rsx_texture_slot_words* saved, rsx_dsp_texture* out, int force)
+{
+    const u32* words = &rsx->regs[M_TEX_OFFSET / 4 + unit * 8];
+    const u32 size1 = rsx->regs[M_TEX_SIZE1 / 4 + unit];
+    if (!force && size1 == saved->size1 &&
+        memcmp(words, saved->registers, sizeof saved->registers) == 0)
+        return 0;
+    memcpy(saved->registers, words, sizeof saved->registers);
+    saved->size1 = size1;
+    rsx_dsp_get_texture(rsx, unit, out);
+    return 1;
+}
+
 void rsx_dsp_get_vertex_texture(const rsx_dispatch* rsx, u32 unit,
                                 rsx_dsp_vertex_texture* out)
 {

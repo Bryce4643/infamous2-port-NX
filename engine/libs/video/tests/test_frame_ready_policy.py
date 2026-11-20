@@ -15,9 +15,13 @@ wait = source[wait_start:wait_end]
 gcm = (root / "engine/libs/video/cellGcmSys.c").read_text()
 route_start = gcm.index("void cellGcm_route_sleep(")
 route_sleep = gcm[route_start:gcm.index("\n}", route_start) + 2]
+wake = (root / "switch/horizon/src/hz_fifo_wake.c").read_text()
+frame_start = wake.index("void hz_fifo_frame_wait(")
+frame_wait = wake[frame_start:wake.index("\n}", frame_start) + 2]
 program = r"""
 #define _GNU_SOURCE
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
@@ -32,7 +36,12 @@ static unsigned route_enabled;
 static struct { unsigned check_ns, requested_us, wake_ns; int ready; } route_clock;
 static unsigned ps3_ft_now(void) { return 1; }
 static void cellGcm_route_enable(void) { ++route_enabled; }
+static _Atomic int wake_enabled, wait_word;
+enum { IDLE, ARMED_FOR_PUT };
+static void hz_fifo_configure_wake(int enabled) { wake_enabled = enabled; }
+static void hz_fifo_idle_wait(unsigned us) { usleep(us); }
 ROUTE_SLEEP
+FIFO_FRAME
 static void frame_wait(int rsx_ok, int us) {
 OPTIONS
 WAIT
@@ -42,7 +51,10 @@ int main(void) {
     const int durations[] = {1, 1000, 4000};
     unsigned cases = 0;
     for(unsigned route = 0; route < 2; ++route)
+    for(unsigned kick = 0; kick < 2; ++kick)
     for(unsigned i = 0; i < 5; ++i) {
+        if (kick) unsetenv("PS3RECOMP_GCM_PUT_WAKE");
+        else setenv("PS3RECOMP_GCM_PUT_WAKE", "0", 1);
         if(settings[i]) setenv("PS3RECOMP_GCM_READY_SKIP", settings[i], 1);
         else unsetenv("PS3RECOMP_GCM_READY_SKIP");
         for(int backend = 0; backend < 2; ++backend)
@@ -53,6 +65,7 @@ int main(void) {
             ready_result = ready; ready_queries = sleeps = 0; duration = 0;
             frame_wait(backend, durations[d]);
             int enabled = i < 3;
+            assert(wake_enabled == (backend && enabled && kick));
             assert(route_enabled == route && route_clock.wake_ns == route);
             assert(ready_queries == (backend && enabled));
             assert(sleeps == !(backend && enabled && ready));
@@ -62,7 +75,7 @@ int main(void) {
     }
     printf("PASS: %u actual frame-wait branch cases; disabled/backend-down short circuit and exact idle durations\n", cases);
 }
-""".replace("ROUTE_SLEEP", route_sleep).replace("OPTIONS", options).replace("WAIT", wait)
+""".replace("ROUTE_SLEEP", route_sleep).replace("FIFO_FRAME", frame_wait).replace("OPTIONS", options).replace("WAIT", wait)
 with tempfile.TemporaryDirectory(prefix="frame-ready-policy-") as tmp:
     path = Path(tmp)
     (path / "test.c").write_text(program)

@@ -33,7 +33,9 @@ static int s_buffer_free[HZ_AUDIO_BUFFERS];
 static int16_t *s_fill;                     /* the buffer being filled */
 static int s_fill_index = -1;
 static uint32_t s_fill_frames;
-static uint64_t s_submitted_frames, s_released_frames, s_dropped_frames;
+/* Only submitted, unexpired buffers can provide reserve for a producer wait. */
+static uint32_t s_queued_frames;
+static int s_counted[HZ_AUDIO_BUFFERS];
 static uint64_t s_last_release_tick;
 static int s_started;
 static Mutex s_lock;
@@ -45,28 +47,28 @@ static void reclaim(void)
     u32 count = 0;
     if (!s_started) return;
     while (R_SUCCEEDED(audoutGetReleasedAudioOutBuffer(&released, &count)) && count && released) {
-        for (int i = 0; i < HZ_AUDIO_BUFFERS; ++i)
-            if (&s_buffers[i] == released) { s_buffer_free[i] = 1; break; }
-        s_released_frames += HZ_AUDIO_FRAMES;
-        ++hz_audio_stats[0];
-        s_last_release_tick = armGetSystemTick();
+        for (int i = 0; i < HZ_AUDIO_BUFFERS; ++i) {
+            if (&s_buffers[i] != released) continue;
+            s_buffer_free[i] = 1;
+            if (s_counted[i]) {
+                s_queued_frames -= HZ_AUDIO_FRAMES;
+                s_counted[i] = 0;
+                s_last_release_tick = armGetSystemTick();
+            }
+            ++hz_audio_stats[0];
+            break;
+        }
         released = NULL; count = 0;
     }
 }
-/* frames the device still holds, as far as the game is concerned */
-static uint64_t outstanding(void)
-{
-    const uint64_t done = s_released_frames + s_dropped_frames;
-    return s_submitted_frames > done ? s_submitted_frames - done : 0;
-}
-/* The device has released nothing for 250 ms although it holds data: count that data as played. */
+/* A late release still frees the actual buffer. Removing its reservation here
+ * prevents that release from charging the next generation of audio a second time. */
 static void unstick(void)
 {
-    if (outstanding() && armTicksToNs(armGetSystemTick() - s_last_release_tick) > 250000000ull) {
-        const uint64_t lost = outstanding();
-        s_dropped_frames += lost;
-        hz_audio_stats[1] += lost;
-        s_last_release_tick = armGetSystemTick();
+    if (s_queued_frames && armTicksToNs(armGetSystemTick() - s_last_release_tick) > 250000000ull) {
+        hz_audio_stats[1] += s_queued_frames;
+        memset(s_counted, 0, sizeof(s_counted));
+        s_queued_frames = 0;
     }
 }
 
@@ -119,8 +121,6 @@ int __wrap_SDL_QueueAudio(uint32_t device, const void *data, uint32_t length)
                 if (s_buffer_free[i]) { s_fill_index = i; break; }
             if (s_fill_index < 0 || !s_started) {
                 /* no device, or it holds every buffer: these frames are counted as played */
-                s_submitted_frames += frames;
-                s_dropped_frames += frames;
                 hz_audio_stats[1] += frames;
                 break;
             }
@@ -139,13 +139,15 @@ int __wrap_SDL_QueueAudio(uint32_t device, const void *data, uint32_t length)
         in += take * 2;
         frames -= take;
         s_fill_frames += take;
-        s_submitted_frames += take;
         if (s_fill_frames == HZ_AUDIO_FRAMES) {
             if (R_FAILED(audoutAppendAudioOutBuffer(&s_buffers[s_fill_index]))) {
                 ++hz_audio_stats[2];
                 s_buffer_free[s_fill_index] = 1;
-                s_dropped_frames += HZ_AUDIO_FRAMES;
                 hz_audio_stats[1] += HZ_AUDIO_FRAMES;
+            } else {
+                if (!s_queued_frames) s_last_release_tick = armGetSystemTick();
+                s_counted[s_fill_index] = 1;
+                s_queued_frames += HZ_AUDIO_FRAMES;
             }
             s_fill_index = -1;
         }
@@ -160,7 +162,7 @@ uint32_t hz_audio_outstanding_frames(void)
     uint64_t frames;
     mutexLock(&s_lock);
     reclaim();
-    frames = outstanding();
+    frames = s_queued_frames;
     mutexUnlock(&s_lock);
     return (uint32_t)frames;
 }
@@ -172,7 +174,7 @@ uint32_t __wrap_SDL_GetQueuedAudioSize(uint32_t device)
     mutexLock(&s_lock);
     reclaim();
     unstick();
-    frames = outstanding();
+    frames = s_queued_frames + (s_fill_index >= 0 ? s_fill_frames : 0);
     mutexUnlock(&s_lock);
     frames = frames > HZ_AUDIO_HIDDEN_FRAMES ? frames - HZ_AUDIO_HIDDEN_FRAMES : 0;
     return (uint32_t)(frames * 2 * sizeof(float));

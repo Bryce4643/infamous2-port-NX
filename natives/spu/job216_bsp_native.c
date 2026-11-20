@@ -497,6 +497,7 @@ int j220_bsp_why(void) { return t_why; }
 
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 static int s_mode = -1;                 /* PS3_NATIVE_J220 */
+static unsigned s_j220_fpcr;            /* declines: SPU thread not in RZ + FZ (hz-0.131 counter) */
 static int j220_entry(spu_context* ctx)
 {
     if (__builtin_expect(__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) < 0, 0)) {
@@ -508,9 +509,20 @@ static int j220_entry(spu_context* ctx)
     if (!s_mode) return 0;
 #if defined(__aarch64__)
     /* the helpers of this TU (SPU_FLOAT_RZ_ONLY) assume the SPU run's FPCR (RZ + FZ): any other, the lifted code decides */
-    if ((edge_getcsr() & EDGE_CSR_FAST) != EDGE_CSR_FAST) return 0;
+    if ((edge_getcsr() & EDGE_CSR_FAST) != EDGE_CSR_FAST) { __atomic_add_fetch(&s_j220_fpcr, 1, __ATOMIC_RELAXED); return 0; }
 #endif
-    return j220_bsp_run(ctx->gpr, ctx->ls);
+    {   /* hz-0.131 (audit): calls and declines were never counted; log-spaced totals by reason */
+        static unsigned s_calls, s_declined;
+        unsigned* const s_fpcr_p = &s_j220_fpcr;
+        const int r = j220_bsp_run(ctx->gpr, ctx->ls);
+        const unsigned c = __atomic_add_fetch(&s_calls, 1, __ATOMIC_RELAXED);
+        if (!r) __atomic_add_fetch(&s_declined, 1, __ATOMIC_RELAXED);
+        if ((c & (c - 1)) == 0 && c >= 64)
+            fprintf(stderr, "[j220] %u call(s): native %u, declined %u (overflow/invalid float: lifted ran), fpcr %u\n", c,
+                    c - __atomic_load_n(&s_declined, __ATOMIC_RELAXED), __atomic_load_n(&s_declined, __ATOMIC_RELAXED),
+                    __atomic_load_n(s_fpcr_p, __ATOMIC_RELAXED));
+        return r;
+    }
 }
 __attribute__((constructor)) static void j220_register(void)
 {

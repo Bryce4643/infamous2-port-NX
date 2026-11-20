@@ -1626,7 +1626,11 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
         return (!zevict && slot < g.n_zdepths && g.zdepths[slot].handle) ? slot : ENG_INVALID;
     }
 
+#ifdef __SWITCH__
+    if (g.be->tag_depth_offset)
+#else
     if (g.shadow.enabled && g.be->tag_depth_offset)
+#endif
         g.be->tag_depth_offset(g.be->user, handle, location, offset);
     eng_zdepth* z = &g.zdepths[slot];
     if (z->handle) g.be->depth_target_release(g.be->user, z->handle);
@@ -2731,6 +2735,30 @@ static u32 eng_button_image_upload(int img, u32 fmt, u32 nlv, u32 remap)
     return handle;
 }
 
+#if defined(HZ_RENDERER_PROFILE_USE) && defined(__clang__)
+/* The route profile predates this upload preparation helper. */
+__attribute__((no_profile_instrument_function))
+#endif
+static const u8* eng_texture_upload_pixels(const rsx_tex_level* level, const u8* face,
+                                           u32 face_index, u32 mip)
+{
+    const rsx_tex_layout* tl = &level->tl;
+    const u8* src = face + level->offset;
+#ifdef __SWITCH__
+    /* Vulkan copies these rows into its own transfer buffer before returning.
+     * The level-zero dump consumers specifically read g.tex_staging. */
+    const int native = tl->compressed ||
+        (!tl->swizzled && (tl->fmt == RSX_TEXFMT_R8 || tl->fmt == RSX_TEXFMT_R8G8));
+    if (native && tl->row_bytes == tl->dst_row_bytes &&
+        (face_index || mip || (!eng_texdump_on() && !s_mods.dump_dir[0])))
+        return src;
+#endif
+    if (!eng_staging_reserve(tl->dst_row_bytes * tl->rows)) return NULL;
+    rsx_texture_decode(g.tex_staging, tl->dst_row_bytes, src, level->w, level->h,
+                       tl, rsx_texture_argb_is_rgba());
+    return g.tex_staging;
+}
+
 /* Decode a guest texture out of guest memory and hand every face and level to
  * the backend. Returns the backend handle, or 0. */
 static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
@@ -2847,13 +2875,11 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         const u8* face = src + (size_t)f * face_stride;
         for (u32 m = 0; m < nlv; m++) {
             const rsx_tex_layout* tl = &lv[m].tl;
-            if (!eng_staging_reserve(tl->dst_row_bytes * tl->rows)) {
+            const u8* pixels = eng_texture_upload_pixels(&lv[m], face, f, m);
+            if (!pixels) {
                 if (!s_upload_into) g.be->texture_release(g.be->user, handle);
                 return 0;
             }
-            rsx_texture_decode(g.tex_staging, tl->dst_row_bytes,
-                               face + lv[m].offset, lv[m].w, lv[m].h, tl,
-                               rsx_texture_argb_is_rgba());
             if (f == 0 && m == 0) {
                 eng_texdump(location, offset, fmt, w, h, tl, mod_key);
                 if (mod_key) eng_texmod_dump(mod_key, location, offset, fmt, w, h, tl);
@@ -2863,7 +2889,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                     s_upload_atlas = rsx_button_icons_upload(fmt, w, h, nlv, g.tex_staging, tl->dst_row_bytes);
             }
             g.be->texture_upload(g.be->user, handle, f, m, lv[m].w, lv[m].h,
-                                 g.tex_staging, tl->dst_row_bytes, tl->rows);
+                                 pixels, tl->dst_row_bytes, tl->rows);
         }
     }
     return handle;
@@ -4115,9 +4141,18 @@ static const rsx_dsp_texture* eng_draw_textures(void)
 {
     static u32 serial;
     static rsx_dsp_texture c[RSX_DSP_NUM_TEXTURES];
+#ifdef __SWITCH__
+    /* Compare the state the consumer actually sees, including bulk seeds and
+     * split-walker handoffs. Guest texture contents are validated elsewhere. */
+    static rsx_texture_slot_words snapshots[RSX_DSP_NUM_TEXTURES];
+    static int snapshots_valid;
+#endif
     if (__builtin_expect(s_texreg_once < 0, 0)) ps3_toggle_watch(PS3T_ENG_TEXREG_ONCE, eng_texreg_once_set);
     if (!__atomic_load_n(&s_texreg_once, __ATOMIC_RELAXED)) {
         for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &c[u]);
+#ifdef __SWITCH__
+        snapshots_valid = 0;
+#endif
         serial = 0;
         s_tex_dec_gen = 0;
         return c;
@@ -4129,7 +4164,13 @@ static const rsx_dsp_texture* eng_draw_textures(void)
         if (__builtin_expect(s_texgen_on < 0, 0)) { const char* e = getenv("PS3RECOMP_ENG_TEXGEN"); s_texgen_on = !(e && e[0] == '0'); }
         const u32 now = g_rsx_dsp_tex_gen;
         if (!s_texgen_on || !gen || gen != now) {
+#ifdef __SWITCH__
+            for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
+                rsx_dsp_refresh_texture_slot(&g.rsx, u, &snapshots[u], &c[u], !(snapshots_valid & s_texgen_on));
+            snapshots_valid = 1;
+#else
             for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &c[u]);
+#endif
             gen = now;
         }
         s_tex_dec_gen = s_texgen_on ? gen : 0;
@@ -5252,6 +5293,46 @@ static int eng_vc_prune(void)
 
 /* Key, then (unless the key is resting) the content hash of the spans. NULL:
  * this draw is not cached. */
+static int s_pair_on = -1;
+/* PS3RECOMP_ENG_PAIR_HASH (default 1; 0 = no pair memo without a write tracker,
+ * as before): where there is no tracker (Horizon: rsx_wt_mode() is 0) the memo
+ * validates the spans it remembers by hashing them -- the same chained hash,
+ * over the same bytes, the full search computes -- instead of asking which
+ * pages were written. It then skips the plan, the key, the table probe and the
+ * span merge, never the read of the guest bytes. */
+static int s_pair_hash = -1;
+static inline int eng_pair_hash_on(void)
+{
+    if (__builtin_expect(s_pair_hash < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_PAIR_HASH");
+        s_pair_hash = !(e && e[0] == '0');
+    }
+    return s_pair_hash;
+}
+/* 0 = no memo; 1 = validated by write tracking (as the Windows build always
+ * did); 2 = validated by hashing the remembered spans (no tracker). */
+static inline int eng_pair_mode(void)
+{
+    if (__builtin_expect(s_pair_on < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_PAIR_MEMO");
+        s_pair_on = !(e && e[0] == '0');
+    }
+    const int wt = (!s_pair_on || s_guest_reader) ? -1 : rsx_wt_mode();
+    const int mode = wt < 0 ? 0 : wt == 1 ? 1 : (wt == 0 && eng_pair_hash_on()) ? 2 : 0;
+    {   /* hz-0.131 (audit): say once which mode the pair memo really runs in, and why if off */
+        static int s_said = -1;
+        if (__builtin_expect(s_said != mode, 0)) {
+            s_said = mode;
+            fprintf(stderr, "[rsx engine] pair memo in use: %s\n",
+                    mode == 1 ? "write tracking" : mode == 2 ? "content hash (PS3RECOMP_ENG_PAIR_HASH)" :
+                    !s_pair_on ? "OFF (PS3RECOMP_ENG_PAIR_MEMO=0)" : s_guest_reader ? "OFF (a guest reader is active)" :
+                    wt != 0 ? "OFF (write tracking mode unsupported)" : "OFF (PS3RECOMP_ENG_PAIR_HASH=0)");
+        }
+    }
+    return mode;
+}
+static inline int eng_pair_on(void) { return eng_pair_mode() != 0; }
+
 /* (rsx5) PS3RECOMP_WTRACK_ARM_SEEN, eng_vc_probe / eng_ic_probe. */
 static int eng_wt_arm_seen(void)
 {
@@ -5328,9 +5409,10 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
     ENG_VC_PREDICT(e);
     if (e->skip_until > g.frames) { ds_vc_skip++; return NULL; }
     const int wt = rsx_wt_mode();
-    if (wt) s_vcp_nm = 0;
+    const int rec = wt || eng_pair_mode() == 2;   /* the merged spans, for eng_pair_note */
+    if (rec) s_vcp_nm = 0;
     if (!e->seen && eng_lazyhash_on()) { e->unhashed = 1; *content = 0; ds_vc_lazy++; return e; }
-    if (wt) {
+    if (rec) {
         s_vcp_nm = nr;
         for (u32 k = 0; k < nr; k++) {
             s_vcp_ms[k] = spans[k].begin;
@@ -5684,15 +5766,6 @@ static void dc_refs_fill(void)
  * Anything else -- shadow tracking, a test reader, more than two spans, a
  * changed register, a pruned table -- goes the whole way as before, which
  * records the pair again. Default 1; 0 = the search every time. */
-static int s_pair_on = -1;
-static inline int eng_pair_on(void)
-{
-    if (__builtin_expect(s_pair_on < 0, 0)) {
-        const char* e = getenv("PS3RECOMP_ENG_PAIR_MEMO");
-        s_pair_on = !(e && e[0] == '0');
-    }
-    return s_pair_on && !s_guest_reader && rsx_wt_mode() == 1;
-}
 static u64 eng_pair_sig(const rsx_vertex_layout_plan* layout, u32 base_index, const eng_ic_entry* e)
 {
     const u32* R = g.rsx.regs;
@@ -5725,6 +5798,23 @@ static eng_vc_entry* eng_pair_try(const eng_ic_entry* e, u64 sig, const rsx_vert
     }
     s_pair_way = w;
     eng_vc_entry* ve = &s_vc[e->pair.vidx[w]];
+    if (eng_pair_mode() == 2) {
+        /* No tracker: the remembered spans are hashed as eng_vc_probe hashes them
+         * (the same chain over the same merged spans), and must give the content
+         * the entry holds -- what the full search's hit tests too. */
+        if (ve->key != e->pair.vkey[w] || !ve->vbuf || ve->unhashed || ve->skip_until > g.frames ||
+            ve->n != e->span || ve->stride != layout->stride) {
+            s_dlx_pm[3]++;
+            return NULL;
+        }
+        u64 c = RSX_VERTEX_HASH_SEED;
+        for (u32 k = 0; k < e->pair.n[w]; k++) {
+            c = eng_hash_span(e->pair.host[w][k], e->pair.len[w][k], c);
+            ds_vc_hashed += e->pair.len[w][k];
+        }
+        if (c != ve->content) { s_dlx_pm[5]++; return NULL; }
+        return ve;
+    }
     if (ve->key != e->pair.vkey[w] || !ve->vbuf || !ve->wt_ok || ve->unhashed || ve->skip_until > g.frames ||
         ve->n != e->span || ve->stride != layout->stride || ve->content != ve->wt_content) {
         s_dlx_pm[3]++;
@@ -5749,8 +5839,10 @@ static void eng_pair_note(eng_ic_entry* e, const eng_vc_entry* ve, u64 sig, u32 
     e->pair.sig[w] = 0;
     { const u32 ei = (u32)(e - s_ic) & 16383u;   /* (fastdraw) DELTA_STATS=2: the signatures this entry was noted with */
       if (s_dlx_psig[0][ei] != sig) { s_dlx_psig[1][ei] = s_dlx_psig[0][ei]; s_dlx_psig[0][ei] = sig; } }
-    if (!sig || !ve->wt_ok || !s_vcp_nm || s_vcp_nm > 2u || rsx_wt_mode() != 1) {
-        s_dlx_pn[!sig ? 0 : !ve->wt_ok ? 1 : !s_vcp_nm ? 2 : s_vcp_nm > 2u ? 3 : 4]++;
+    const int pmode = eng_pair_mode();   /* 1: tracker; 2: spans validated by hash */
+    const int tracked = pmode == 2 ? (!ve->unhashed && ve->vbuf != 0) : ve->wt_ok != 0;
+    if (!sig || !tracked || !s_vcp_nm || s_vcp_nm > 2u || !pmode) {
+        s_dlx_pn[!sig ? 0 : !tracked ? 1 : !s_vcp_nm ? 2 : s_vcp_nm > 2u ? 3 : 4]++;
         s_dlx_pn[7] += s_vcp_nm;
         return;
     }

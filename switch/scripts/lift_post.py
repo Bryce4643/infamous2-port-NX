@@ -7,6 +7,7 @@ The index kernel's check run (PS3_NATIVE_EDGE_IDX=2, natives/spu/edge223_native.
 with what the lifted 0xC7B8 left; the compare runs after each of the two lifted calls of 0xC7B8 returns, so a
 call to edge_idx_check_after is added after both (idempotent)."""
 import os
+import subprocess
 import sys
 
 spu = sys.argv[1]
@@ -46,3 +47,43 @@ if check not in src:
     src = src.replace(call, call + check)
     open(edge, "w").write(src)
 print("natives hooked:", {m: len(a) for m, a in want.items()}, "; index check calls:", src.count(check))
+
+# The audio reverb loop (switch/natives/audio/aud_fdn_native.c, image 322 = relocmod_0090ce80): its hook at the head of the
+# 4-sample loop and the check run's hook after the loop sit INSIDE the merged body of 0x16D8, where the lifter's own
+# SPU_NATIVE_FILE hooks (function starts) do not reach. Idempotent; stops on any text it does not know.
+reg = open(os.path.join(spu, "relocmods_register.c"), errors="replace").read()
+if "spu_begin_image(322); relocmod_0090ce80_spu_recomp_register();" not in reg:
+    sys.exit("FAIL: relocmod_0090ce80 is not image 322 any more (AUD_IMAGE in switch/natives/audio/aud_fdn_native.c)")
+patcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "natives", "audio", "patch_lifted.py")
+r = subprocess.run([sys.executable, "-I", patcher, "merged", os.path.join(spu, "relocmod_0090ce80", "spu_recomp.c")])
+if r.returncode:
+    sys.exit("FAIL: the audio reverb loop hooks (switch/natives/audio/patch_lifted.py)")
+
+# The other audio natives (switch/natives/audio/): each is a hook text-patched into its lifted relocmod by patch_lifted.py, which stops
+# the lift step on any text it does not know (a block whose statements changed, a half-edited hook). mode -> (relocmod, image id in
+# relocmods_register.c, what it is). Idempotent.
+for mode, module, image, what in (
+        ("biquad", "relocmod_00907980", 319, "the biquad filter bank, function 0x30 (aud_biquad_native.c)"),
+        ("flt4", "relocmod_008f4300", 312, "the four-state filter, function 0x30 (aud_flt4_native.c)"),
+        ("gain", "relocmod_00905b00", 318, "the channel gain curve, the float block at loc_00001328 of function 0x30 (aud_gain_native.c)"),
+        ("allpass", "relocmod_0090ce80", 322, "the two all-pass loops of the reverb at loc_00003428 / loc_00003278 of function 0x16D8 (aud_allpass_native.c)"),
+        ("tabmul", "relocmod_008f7300", 314, "the table-gain loop at loc_00002568 of function 0x2320 (aud_tabmul_native.c)")):
+    if "spu_begin_image(%d); %s_spu_recomp_register();" % (image, module) not in reg:
+        sys.exit("FAIL: %s is not image %d any more (the *_IMAGE of switch/natives/audio/ for %s)" % (module, image, what))
+    r = subprocess.run([sys.executable, "-I", patcher, mode, os.path.join(spu, module, "spu_recomp.c")])
+    if r.returncode:
+        sys.exit("FAIL: the audio %s hook (switch/natives/audio/patch_lifted.py)" % mode)
+
+# ---- enemy-job natives (switch/natives/enemy/, switch/natives/job217_native.c) ----
+# natives-switch.txt makes a full lift emit the hook of jobmod_a8878f357356_e58a0 0x9A78 itself; for a lift that already exists
+# patch_hooks.py puts the very same statement in (idempotent, stops on text it does not know). check_images.py: every job-module native
+# registers by numeric image id, the hooks sit by module NAME, so the id of each native must be the one jobmods_register.c gives its module.
+_enemy = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "natives", "enemy")
+r = subprocess.run([sys.executable, "-I", os.path.join(_enemy, "patch_hooks.py"),
+                    os.path.join(spu, "jobmod_a8878f357356_e58a0", "spu_recomp.c"), "jobmod_a8878f357356_e58a0", "9A78"])
+if r.returncode:
+    sys.exit("FAIL: the job 217 hook (switch/natives/enemy/patch_hooks.py)")
+r = subprocess.run([sys.executable, "-I", os.path.join(_enemy, "check_images.py"),
+                    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."), spu])
+if r.returncode:
+    sys.exit("FAIL: a native's image id is not the one the lift gives its module (switch/natives/enemy/check_images.py)")

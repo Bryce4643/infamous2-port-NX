@@ -82,17 +82,73 @@ void hz_target_frame(unsigned frame, unsigned draws)
     }
 }
 
+static int finish_capture_file(FILE *f, const char *partial, const char *path)
+{
+    int ok = !ferror(f) && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok && rename(partial, path) == 0;
+}
+
+/* Only complete calls have a known cost. A missing first/last marker, including
+ * trace overflow during a call, must not assign samples to an invented interval. */
+static int save_drain_profile(const char *directory, uintptr_t ref, uint64_t begin, uint64_t end,
+                              unsigned used, unsigned failures, unsigned event_count)
+{
+    const uint64_t min_wall_ns = 1000000; /* Same 1 ms cut used on the tower trace. */
+    char path[200], partial[220];
+    snprintf(path, sizeof path, "%s/drain-profile-" HZ_VERSION "-%llu.tsv", directory, (unsigned long long)begin);
+    snprintf(partial, sizeof partial, "%s.part", path);
+    FILE *f = fopen(partial, "w");
+    if (!f) return 0;
+    fprintf(f, "# " HZ_VERSION " kind=drain-profile-v1 ref=%llx begin=%llu end=%llu target=%u trigger_frame=%u trigger_draws=%u min_wall_ns=%llu samples=%u failures=%u dropped=%u\n",
+            (unsigned long long)ref, (unsigned long long)begin, (unsigned long long)end, capture.target,
+            capture.trigger_frame, capture.trigger_draws, (unsigned long long)min_wall_ns, used, failures,
+            atomic_load(&capture.dropped));
+    const phase_event *start = NULL;
+    uint64_t wall_ns = 0, cpu_ns = 0;
+    unsigned complete = 0, qualifying = 0, with_cpu_clock = 0, selected = 0, next_sample = 0;
+    for (unsigned i = 0; i < event_count; ++i) {
+        const phase_event *event = &capture.events[i];
+        if (event->phase == HZ_DRAIN) start = event;
+        if (event->phase != HZ_DRAIN_DONE || !start) continue;
+        if (event->ns >= start->ns) {
+            uint64_t duration = event->ns - start->ns;
+            ++complete;
+            if (duration >= min_wall_ns) {
+                ++qualifying;
+                wall_ns += duration;
+                if (start->cpu <= event->cpu && event->cpu != UINT64_MAX) {
+                    ++with_cpu_clock;
+                    cpu_ns += event->cpu - start->cpu;
+                }
+                while (next_sample < used && capture.samples[next_sample].ns < event->ns) {
+                    const pc_sample *sample = &capture.samples[next_sample++];
+                    if (sample->ns < start->ns) continue;
+                    fprintf(f, "B\t%llx\t%llx\n", (unsigned long long)sample->pc, (unsigned long long)sample->lr);
+                    ++selected;
+                }
+            }
+        }
+        start = NULL;
+    }
+    fprintf(f, "T\t%u\t%u\t%u\t%llu\t%llu\t%u\n", complete, qualifying, with_cpu_clock,
+            (unsigned long long)wall_ns, (unsigned long long)cpu_ns, selected);
+    return finish_capture_file(f, partial, path);
+}
+
 static int save_capture(const char *directory, uintptr_t ref, uint64_t begin, uint64_t end,
                         unsigned used, unsigned failures)
 {
     static const char *const phases[] = {"wait","wake","tick","tick_done","present","present_done",
         "drain","drain_done","pump","pump_done","frame","flip_check","flip_check_done"};
+    const unsigned n = atomic_load_explicit(&capture.count, memory_order_acquire);
+    int profiled = save_drain_profile(directory, ref, begin, end, used, failures, n);
+    fprintf(stderr, "[target] drain-profile saved=%d id=%llu\n", profiled, (unsigned long long)begin);
     char path[200], partial[220];
     snprintf(path, sizeof path, "%s/target-" HZ_VERSION "-%llu.tsv", directory, (unsigned long long)begin);
     snprintf(partial, sizeof partial, "%s.part", path);
     FILE *f = fopen(partial,"w");
     if (!f) return 0;
-    const unsigned n = atomic_load_explicit(&capture.count, memory_order_acquire);
     fprintf(f, "# " HZ_VERSION " ref=%llx begin=%llu end=%llu target=%u trigger_frame=%u trigger_draws=%u samples=%u events=%u dropped=%u failures=%u\n",
         (unsigned long long)ref, (unsigned long long)begin, (unsigned long long)end, capture.target,
         capture.trigger_frame, capture.trigger_draws, used, n, atomic_load(&capture.dropped), failures);
@@ -106,9 +162,7 @@ static int save_capture(const char *directory, uintptr_t ref, uint64_t begin, ui
         fprintf(f,"P\t%llu\t%llu\t%llx\t%llx\n",(unsigned long long)p->ns,
             (unsigned long long)p->resume_ns,(unsigned long long)p->pc,(unsigned long long)p->lr);
     }
-    int ok = !ferror(f) && fflush(f)==0 && fsync(fileno(f))==0;
-    if (fclose(f) != 0) ok = 0;
-    return ok && rename(partial,path)==0;
+    return finish_capture_file(f, partial, path);
 }
 
 void hz_target_poll(const char *directory, uintptr_t ref)

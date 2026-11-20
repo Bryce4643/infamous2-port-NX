@@ -10,6 +10,7 @@
 #ifndef SPU_CONTEXT_H
 #define SPU_CONTEXT_H
 
+#include "spu_vis.h"
 #include "../../include/ps3emu/ps3types.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include <stdint.h>
@@ -46,7 +47,7 @@ extern "C" {
  * be one load and a branch: it was a real call (the function-local statics
  * kept it out of line) and ~9% of GH3's FMOD mixer task. The list lives in
  * spu_channels.c; g_spu_ls_watch_n is -1 until the first check reads the env. */
-extern int g_spu_ls_watch_n;
+extern SPU_HIDDEN int g_spu_ls_watch_n;
 struct spu_context;
 void spu_ls_watch_slow(const struct spu_context* c, uint32_t lsa, int is_write,
                        const uint8_t* p, uint32_t pc, uint32_t lr);
@@ -188,7 +189,7 @@ typedef struct spu_channel {
  * -----------------------------------------------------------------------*/
 /* Independently streamed code buffers resident at once (a job batch can stage
  * eight or nine relocatable modules beside the policy module). */
-#define SPU_RESIDENT_CODE_SLOTS 16
+#define SPU_RESIDENT_CODE_SLOTS 32   /* hz-0.131: 16 ran out for the audio relocmods at full detail (run92 "spu_code_slots FULL") */
 #define SPU_IB_CACHE_SIZE 256   /* spu_indirect_branch inline cache entries (power of two) */
 
 typedef struct spu_context {
@@ -642,7 +643,7 @@ SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
-extern int g_spu_ls_dbg;     /* any LS debug hook armed (spu_channels.c) */
+extern SPU_HIDDEN int g_spu_ls_dbg;     /* any LS debug hook armed (spu_channels.c) */
 static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
 {
     /* SPU_LS_LOWREAD=1: a job that reads its OWN first bytes as data is
@@ -1053,7 +1054,7 @@ static inline int spu_channel_has_data(const spu_channel* ch)
 
 /* Indirect-branch dispatcher (spu_channels.c): resolves ctx->pc to a lifted
  * function in the active image and runs it. Referenced by SPU_RET/SPU_DRAIN. */
-void spu_indirect_branch(spu_context* ctx);
+void spu_indirect_branch(spu_context* ctx) SPU_HIDDEN;
 
 /* Pending cross-function transfer target; NULL when none. Lives in the
  * context (see spu_context.tramp_fn); every use site has `ctx` in scope. */
@@ -1186,8 +1187,8 @@ static inline void spu_pchist_tick(const spu_context* ctx)
  * enabled. Anything else takes the trampoline as before.
  * PS3_SPU_DIRECT=0 (environment or PS3_TOGGLE_FILE) = always the trampoline;
  * diagnostics that watch each drain step turn it off (spu_drain.c). */
-extern volatile int g_spu_direct;       /* -1 not read yet, 0 off, 1 on */
-extern uint8_t g_spu_stack_reset_hint[1024];
+extern SPU_HIDDEN volatile int g_spu_direct;       /* -1 not read yet, 0 off, 1 on */
+extern SPU_HIDDEN uint8_t g_spu_stack_reset_hint[1024];
 #if defined(__clang__)
 #  define SPU_DIRECT_TAIL(ctx, fn) __attribute__((musttail)) return fn(ctx)
 #else
@@ -1211,7 +1212,7 @@ extern uint8_t g_spu_stack_reset_hint[1024];
  * SPU_DIRECT plus the ones spu_indirect_branch makes before its fast path (a stop
  * request, an interrupt register save armed). Otherwise it takes the indirect
  * branch as before. PS3_SPU_CONST_BI=0 = always the indirect branch (spu_drain.c). */
-extern volatile int g_spu_const_bi;
+extern SPU_HIDDEN volatile int g_spu_const_bi;
 #define SPU_CONST_BI_OK(ctx, PC)                                                  \
     (g_spu_const_bi > 0 && g_spu_direct > 0 &&                                    \
      !__atomic_load_n(&(ctx)->stop_request, __ATOMIC_RELAXED) &&                 \

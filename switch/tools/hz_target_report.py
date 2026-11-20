@@ -8,6 +8,48 @@ import statistics
 import subprocess
 from pathlib import Path
 
+def symbol_resolver(nm, elf, reference):
+    symbols = []
+    binary = subprocess.check_output([nm,"-n","--defined-only",str(elf)], text=True)
+    for row in binary.splitlines():
+        fields = row.split(None,2)
+        if len(fields)==3 and fields[1] in ("T","t","W","w"):
+            symbols.append((int(fields[0],16),fields[2]))
+    addresses = [a for a,_ in symbols]
+    base = reference - next(a for a,n in symbols if n=="__libnx_exception_handler")
+    def resolve(pc):
+        address = pc-base
+        i = bisect.bisect_right(addresses,address)-1
+        return symbols[i][1] if 0<=i<len(symbols) and address<=addresses[-1] else "(outside ELF text)"
+    return resolve
+
+
+def drain_profile(meta, lines, resolve):
+    if not lines or not lines[-1].startswith("T\t"):
+        raise ValueError("incomplete drain profile")
+    complete, qualifying, with_cpu, wall_ns, cpu_ns, selected = map(int, lines[-1].split("\t")[1:])
+    if len(lines) - 1 != selected or not 0 <= selected <= int(meta["samples"]):
+        raise ValueError("incomplete drain samples")
+    if not 0 <= with_cpu <= qualifying <= complete or min(wall_ns, cpu_ns) < 0:
+        raise ValueError("invalid drain totals")
+    pcs, callers = collections.Counter(), collections.Counter()
+    for line in lines[:-1]:
+        tag, pc, lr = line.split("\t")
+        if tag != "B":
+            raise ValueError("unexpected drain row")
+        function = resolve(int(pc, 16))
+        # AArch64 LR is the return address. Resolve the call instruction,
+        # including a tail-of-function call next to the following symbol.
+        caller = resolve(int(lr, 16) - 4)
+        pcs[function] += 1
+        callers[(function, caller)] += 1
+    return {"metadata": meta, "qualifying_drains": qualifying, "complete_drains": complete,
+            "drains_with_cpu_clock": with_cpu, "qualifying_drain_wall_ms": wall_ns / 1e6,
+            "qualifying_drain_cpu_ms": cpu_ns / 1e6, "samples_in_qualifying_drains": selected,
+            "pc_counts": pcs.most_common(), "pc_and_caller_counts":
+                [(pc, lr, count) for (pc, lr), count in callers.most_common()]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
@@ -16,10 +58,18 @@ def main():
     args = parser.parse_args()
     lines = args.capture.read_text().splitlines()
     # The trace format is independent of the build that recorded it.
-    version = re.match(r"^# hz-0\.(\d{1,6}) ", lines[0]) if lines else None
+    version = re.match(r"^# hz-0\.(\d{1,6})(?:-pgo)? ", lines[0]) if lines else None
     if not version or int(version[1]) < 107:
         parser.error("expected a supported render-thread target capture")
     meta = dict(field.split("=") for field in lines[0].split()[2:])
+    resolve = symbol_resolver(args.nm, args.elf, int(meta["ref"], 16))
+    if meta.get("kind") == "drain-profile-v1":
+        try:
+            summary = drain_profile(meta, lines[1:], resolve)
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(summary, indent=2))
+        return
     begin, end = int(meta["begin"]), int(meta["end"])
     events, samples = [], []
     for line in lines[1:]:
@@ -34,18 +84,6 @@ def main():
             parser.error("unexpected row")
     if len(events) != int(meta["events"]) or len(samples) != int(meta["samples"]):
         parser.error("incomplete capture")
-    symbols = []
-    binary = subprocess.check_output([args.nm,"-n","--defined-only",str(args.elf)], text=True)
-    for row in binary.splitlines():
-        fields = row.split(None,2)
-        if len(fields)==3 and fields[1] in ("T","t","W","w"):
-            symbols.append((int(fields[0],16),fields[2]))
-    addresses = [a for a,_ in symbols]
-    base = int(meta["ref"],16) - next(a for a,n in symbols if n=="__libnx_exception_handler")
-    def resolve(pc):
-        address = pc-base
-        i = bisect.bisect_right(addresses,address)-1
-        return symbols[i][1] if 0<=i<len(symbols) and address<=addresses[-1] else "(outside ELF text)"
     times = [e[0] for e in events]
     assert times == sorted(times) and begin < end
     by_phase, drain_pc, drain_lr = collections.Counter(), collections.Counter(), collections.Counter()

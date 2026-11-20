@@ -2257,6 +2257,8 @@ void cellGcm_hattr_take(unsigned long long* drain_ns, unsigned long long* sema_n
 #ifdef __SWITCH__
 /* First observed PPU PUT store between drain entries. Park/label changes have
  * independent readiness, so a zero publication marker is meaningful. */
+#include "rsx_fifo_draw_scope.h"
+_Thread_local rsx_fifo_draw_scope *rsx_current_draw_scope;
 static int route_fifo_enabled;
 static uint64_t route_put_ns;
 static _Thread_local struct {
@@ -2274,12 +2276,13 @@ void cellGcm_route_put_written(void)
     uint64_t empty = 0, now = ps3_ft_now();
     __atomic_compare_exchange_n(&route_put_ns, &empty, now, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
+extern void hz_fifo_idle_wait(unsigned us);
 void cellGcm_route_sleep(unsigned us, int ready)
 {
     route_clock.check_ns = ps3_ft_now();
     route_clock.requested_us = ready ? 0 : us;
     route_clock.ready = ready;
-    if (!ready) usleep(us);
+    if (!ready) hz_fifo_idle_wait(us);
     route_clock.wake_ns = ps3_ft_now();
 }
 extern uint64_t hz_draw_thread_cpu_ns(void) __attribute__((weak));
@@ -2317,7 +2320,16 @@ void cellGcm_rsx_process_fifo(void)
     const uint64_t start_cpu = route && hz_draw_thread_cpu_ns ? hz_draw_thread_cpu_ns() : UINT64_MAX;
 #endif
     s_ha_drain_t0 = ps3_ft_now();
+#ifdef __SWITCH__
+    rsx_fifo_draw_scope scope = {0};
+    rsx_fifo_draw_scope *outer_scope = rsx_current_draw_scope;
+    rsx_current_draw_scope = &scope;
+#endif
     gcm_rsx_process_fifo_unlocked();
+#ifdef __SWITCH__
+    if (scope.finish) scope.finish();
+    rsx_current_draw_scope = outer_scope;
+#endif
     if (g_rsx_drain_end_hook) g_rsx_drain_end_hook();   /* (rsx-par) PS3RECOMP_VK_BT: the recording worker idle */
     s_ha_drain_ns += ps3_ft_now() - s_ha_drain_t0;   /* (the present inside may have taken a part) */
     s_ha_drain_t0 = 0;

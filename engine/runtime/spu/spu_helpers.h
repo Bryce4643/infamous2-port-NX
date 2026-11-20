@@ -13,6 +13,7 @@
 #ifndef SPU_HELPERS_H
 #define SPU_HELPERS_H
 
+#include "spu_vis.h"
 #include "spu_context.h"
 #include <string.h>
 #include <math.h>
@@ -2683,13 +2684,13 @@ static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  * PS3_SPU_WRCH_INLINE not 0). */
 #if defined(SPU_LS_FASTPATH) && SPU_LS_FASTPATH && !defined(SPU_NO_WRCH_INLINE)
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
-extern int g_spu_wrch_inline;
-extern volatile int g_spu_jobrec_mode;
+extern SPU_HIDDEN int g_spu_wrch_inline;
+extern SPU_HIDDEN volatile int g_spu_jobrec_mode;
 /* Upstream v0.5.2's PS3_SPU_FASTCH entries (spu_channels.c): plain GET/PUT and the tag update, a
  * path that drops mfc_submit's two fences (x86-64's ordering stands in for them; in the Switch build it
  * is OFF by default and, when switched on, keeps the fences: see spu_channels.c). Declared for the
  * second inline test in spu_wrch_inl below. */
-extern int g_spu_fastch;
+extern SPU_HIDDEN int g_spu_fastch;
 void spu_wrch_cmd_fast(spu_context* ctx, uint32_t cmd);
 void spu_wrch_tagupd_fast(spu_context* ctx, uint32_t v);
 /* PS3_SPU_CMD_FAST (default 1 in the Switch build; our local change, kept alongside upstream's FASTCH, and
@@ -2710,7 +2711,7 @@ void spu_wrch_tagupd_fast(spu_context* ctx, uint32_t v);
 #  endif
 #endif
 #if PS3_SPU_CMD_FAST_INLINE
-extern int g_spu_cmd_fast;
+extern SPU_HIDDEN int g_spu_cmd_fast;
 void spu_mfc_cmd(spu_context* ctx, uint32_t cmd);
 void spu_mfc_tag_update(spu_context* ctx, uint32_t v);
 #endif
@@ -2754,7 +2755,7 @@ static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx,
  * atomic (MFC_RdTagStat, MFC_RdAtomicStat: context fields under PS3_SPU_CH_LEAN). Published by
  * spu_rdch's first call (CH_LEAN on, SPU_CHHIST / SPU_POLLTRACE unset); recorder off only. */
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
-extern int g_spu_rdch_inline;
+extern SPU_HIDDEN int g_spu_rdch_inline;
 static inline __attribute__((always_inline)) u128 spu_rdch_inl(spu_context* ctx, uint32_t ch)
 {
     if (__builtin_constant_p(ch) && (ch == MFC_RdTagStat || ch == MFC_RdAtomicStat) &&
@@ -2772,9 +2773,9 @@ static inline __attribute__((always_inline)) u128 spu_rdch_inl(spu_context* ctx,
  * depth at the limit (the guard reports it), goes to spu_drain_call. g_spu_drain_inline is
  * published by the first spu_drain_call. */
 #if defined(SPU_LS_FASTPATH) && SPU_LS_FASTPATH && !defined(SPU_NO_DRAIN_INLINE)
-extern int g_spu_drain_inline;
-extern uint32_t g_spu_depth_max_pub;
-void spu_indirect_branch(spu_context* ctx);
+extern SPU_HIDDEN int g_spu_drain_inline;
+extern SPU_HIDDEN uint32_t g_spu_depth_max_pub;
+void spu_indirect_branch(spu_context* ctx) SPU_HIDDEN;
 static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context* ctx, uint32_t return_pc)
 {
     void (*const tf)(spu_context*) = ctx->tramp_fn;

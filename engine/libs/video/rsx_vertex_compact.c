@@ -428,6 +428,23 @@ static inline void rsx_decode_cmp32(const u8* source, void* output)
     memcpy(output, decoded, sizeof decoded);
 }
 
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define RSX_FETCH_SSE2 1
+#endif
+
+#if defined(__SWITCH__) && !defined(RSX_FETCH_SSE2)
+/* Keep the A57 loop in its own register frame. In the format dispatcher
+ * clang outlines the scalar decoder and spills live state for each vertex. */
+static __attribute__((noinline)) void rsx_vertex_fetch_cmp32_run(
+    const u8* source, u8* output, u32 count, u32 source_stride, u32 output_stride)
+{
+    for (u32 i = 0; i < count; ++i)
+        rsx_decode_cmp32(source + (u64)i * source_stride,
+                         output + (u64)i * output_stride);
+}
+#endif
+
 static inline void rsx_decode_snorm16x3(const u8* source, void* output)
 {
     const float decoded[4] = {
@@ -603,11 +620,6 @@ int rsx_vertex_fetch_all(
  * an inline stream) takes the attribute's ordinary loop. Divide mode decodes
  * once per repeated source group within a covered, non-overlapping span.
  * Bit-identical to rsx_vertex_fetch_all (tests/test_vertex_fetch.c). */
-#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
-#include <emmintrin.h>
-#define RSX_FETCH_SSE2 1
-#endif
-
 static float s_u8n_tab[256];
 static volatile int s_u8n_ready;
 static void rsx_u8n_init(void)
@@ -657,6 +669,59 @@ static void rsx_vertex_fetch_half4(const u8* base, u8* out, u32 count,
         memcpy(out + (u64)i * output_stride, bits, sizeof bits);
     }
 }
+
+#ifdef __SWITCH__
+/* High bits supply the binary32 exponent. The low ten bits enable the
+ * guest mantissa except for half exponent zero, which flushes to signed zero. */
+#define HALF_EXP(e) (((e) << 23) | 0x3ffu)
+static const u32 rsx_half_exponent[32] = {
+    0, HALF_EXP(113u), HALF_EXP(114u), HALF_EXP(115u), HALF_EXP(116u), HALF_EXP(117u),
+    HALF_EXP(118u), HALF_EXP(119u), HALF_EXP(120u), HALF_EXP(121u), HALF_EXP(122u),
+    HALF_EXP(123u), HALF_EXP(124u), HALF_EXP(125u), HALF_EXP(126u), HALF_EXP(127u),
+    HALF_EXP(128u), HALF_EXP(129u), HALF_EXP(130u), HALF_EXP(131u), HALF_EXP(132u),
+    HALF_EXP(133u), HALF_EXP(134u), HALF_EXP(135u), HALF_EXP(136u), HALF_EXP(137u),
+    HALF_EXP(138u), HALF_EXP(139u), HALF_EXP(140u), HALF_EXP(141u), HALF_EXP(142u),
+    HALF_EXP(255u)
+};
+#undef HALF_EXP
+static inline __attribute__((always_inline)) u32 rsx_lookup_half(const u8 *source)
+{
+    const u16 word = (u16)((source[0] << 8) | source[1]);
+    const u32 exponent = rsx_half_exponent[(word >> 10) & 31u];
+    return ((u32)(word & 0x8000u) << 16) |
+           (exponent & 0x7f800000u) | ((word & exponent) << 13);
+}
+
+static inline __attribute__((always_inline)) void rsx_vertex_fetch_partial_half_run(
+    const u8* base, u8* out, u32 count, u32 source_stride, u32 output_stride, u32 components)
+{
+    for (u32 i = 0; i < count; ++i) {
+        const u8* source = base + (u64)i * source_stride;
+        u32 bits[4] = {0u, 0u, 0u, 0x3f800000u};
+        for (u32 lane = 0; lane < components; ++lane)
+            bits[lane] = rsx_lookup_half(source + lane * 2);
+        memcpy(out + (u64)i * output_stride, bits, sizeof bits);
+    }
+}
+
+/* Select once per span. Keeping this outside the profiled parent preserves
+ * the live dock-to-tower counters on the rest of the format dispatcher. */
+static __attribute__((noinline,no_profile_instrument_function)) void rsx_vertex_fetch_fixed_half(
+    const u8* base, u8* out, u32 count, u32 source_stride, u32 output_stride, u32 components)
+{
+    switch (components) {
+    case 2:
+        rsx_vertex_fetch_partial_half_run(base, out, count, source_stride, output_stride, 2);
+        break;
+    case 3:
+        rsx_vertex_fetch_partial_half_run(base, out, count, source_stride, output_stride, 3);
+        break;
+    case 4:
+        rsx_vertex_fetch_half4(base, out, count, source_stride, output_stride);
+        break;
+    }
+}
+#endif
 
 /* A divided attribute repeats each source element across a run of vertices.
  * Keep its group decoder out of the ordinary A57 fetch dispatcher's frame. */
@@ -754,8 +819,13 @@ static int rsx_vertex_fetch_slot_fast(
         return 1;
     }
     if (type == RSX_VTX_TYPE_HALF && size <= 4) {
+#ifdef __SWITCH__
+        if (size >= 2) {
+            rsx_vertex_fetch_fixed_half(base, out + slot * 16u, count, sstride, ostride, size);
+#else
         if (size == 4) {
             rsx_vertex_fetch_half4(base, out + slot * 16u, count, sstride, ostride);
+#endif
             return 1;
         }
         RSX_FAST_LOOP({
@@ -847,7 +917,11 @@ static int rsx_vertex_fetch_slot_fast(
         return 1;
     }
     if (type == RSX_VTX_TYPE_CMP32) {
+#ifdef __SWITCH__
+        rsx_vertex_fetch_cmp32_run(base, out + slot * 16u, count, sstride, ostride);
+#else
         RSX_FAST_LOOP({ rsx_decode_cmp32(src, vo); })
+#endif
         return 1;
     }
 #endif

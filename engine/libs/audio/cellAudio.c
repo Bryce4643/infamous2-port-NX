@@ -883,7 +883,18 @@ static void audio_route_report(audio_route_trace *trace, uint64_t now)
     trace->longest = (audio_route_gap){0};
     trace->recovered = 0;
 }
+/* Discard stale wall-clock credit after a stall. Guest read indices and
+ * event notifications advance only for blocks the mixer actually produces. */
+static unsigned long long audio_schedule_time_us(unsigned long long elapsed_us,
+        unsigned long long mixed_us, unsigned long long *discarded_us)
+{
+    const unsigned long long max_lag_us = 50000;
+    if (elapsed_us - *discarded_us > mixed_us + max_lag_us)
+        *discarded_us = elapsed_us - mixed_us;
+    return elapsed_us - *discarded_us;
+}
 #endif
+
 static void* audio_mix_thread_func(void* arg)
 {
     (void)arg;
@@ -920,6 +931,7 @@ static void* audio_mix_thread_func(void* arg)
     struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     unsigned long long mixed = 0;
 #ifdef __SWITCH__
+    unsigned long long discarded_us = 0;
     const char *route_env = getenv("PS3RECOMP_ROUTE_TIMING");
     const int trace_route = route_env && !strcmp(route_env, "1");
     audio_route_trace route = {0};
@@ -929,8 +941,13 @@ static void* audio_mix_thread_func(void* arg)
         unsigned long long el_us = (unsigned long long)(now.tv_sec - t0.tv_sec) * 1000000ull
                                  + (unsigned long long)((now.tv_nsec - t0.tv_nsec) / 1000);
         unsigned long long ahead_us = mixed * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
+#ifdef __SWITCH__
+        const unsigned long long schedule_us = audio_schedule_time_us(el_us, ahead_us, &discarded_us);
+#else
+        const unsigned long long schedule_us = el_us;
+#endif
         if (audio_backend_queued_samples() >= CELL_AUDIO_BLOCK_SAMPLES * (unsigned)qb ||
-            ahead_us > el_us + (unsigned long long)qb * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull) {
+            ahead_us > schedule_us + (unsigned long long)qb * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull) {
             usleep(1000);
             continue;
         }

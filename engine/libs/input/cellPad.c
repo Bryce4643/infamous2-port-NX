@@ -1378,6 +1378,11 @@ static int pad_env_int(const char* var, int file, int def)
  * the mouse is not moving, so the keys keep the right stick). */
 /* File scope so the in-game menu can read and change them live. */
 static int s_mouse_on = -1, s_mouse_invert_x, s_mouse_invert_y, s_mouse_dz;
+#ifdef __SWITCH__
+enum { PAD_HAS_HOST_MOUSE = 0 };
+#else
+enum { PAD_HAS_HOST_MOUSE = 1 };
+#endif
 static float s_mouse_sens;
 /* [mouse] direct mode (pad_mouse_direct.h): 1 direct, 0 stick; aiming sensitivity;
  * the title has a camera that takes the motion; the claim (cellPad_host_mouse_direct_take). */
@@ -1422,7 +1427,7 @@ static void pad_mouse_settings_load(void)
     { float a = e ? (float)atof(e) : map->mouse_aim_sens > 0.0f ? map->mouse_aim_sens : 1.0f;
       s_mouse_aim_sens = a > 0.0f ? a : 1.0f; }
     s_mouse_mode     = pad_mouse_mode_from(getenv("PS3_MOUSE_MODE"), map->mouse_mode >= 0 ? map->mouse_mode : 1);
-    s_mouse_on       = pad_env_int("PS3_MOUSE", map->mouse_camera, 1) != 0;
+    s_mouse_on       = PAD_HAS_HOST_MOUSE && pad_env_int("PS3_MOUSE", map->mouse_camera, 1) != 0;
 }
 /* [mouse] direct mode, for the menu (vk_overlay_mouse.inc) and the title. */
 int   cellPad_host_mouse_mode(void) { pad_mouse_settings_load(); return s_mouse_mode; }
@@ -1478,7 +1483,7 @@ void cellPad_host_set_mouse_settings(float sens, int invert_x, int invert_y)
 void cellPad_host_set_mouse_camera(int on)
 {
     pad_mouse_settings_load();
-    s_mouse_on = on != 0;
+    s_mouse_on = PAD_HAS_HOST_MOUSE && on != 0;
 }
 
 /* PS3_INPUT_MODE: what drives the game.
@@ -1665,6 +1670,7 @@ static void pad_poll_mouse(uint32_t* ctl, int* mrx, int* mry)
  * and capture in PS3_INPUT_MAP, else yes. Safe before cellPadInit. */
 int cellPad_host_mouse_capture_wanted(void)
 {
+    if (!PAD_HAS_HOST_MOUSE) return 0;
     const PadInputMap* map = pad_map();
     return pad_env_int("PS3_MOUSE", map->mouse_camera, 1) != 0 &&
            pad_env_int("PS3_MOUSE_CAPTURE", map->mouse_capture, 1) != 0;
@@ -1673,7 +1679,7 @@ int cellPad_host_mouse_capture_wanted(void)
  * menu); the window asks cellPad_host_mouse_active before it captures. */
 int cellPad_host_mouse_capture_setting(void)
 {
-    return pad_env_int("PS3_MOUSE_CAPTURE", pad_map()->mouse_capture, 1) != 0;
+    return PAD_HAS_HOST_MOUSE && pad_env_int("PS3_MOUSE_CAPTURE", pad_map()->mouse_capture, 1) != 0;
 }
 
 /* ---- the real keyboard and mouse on Windows -------------------------------
@@ -1692,7 +1698,8 @@ static int pad_kbm_on(void)
         if (e && *e) v = e[0] != '0';
         else if (getenv("PAD_NO_KEYBOARD")) v = 0;
         else v = !(sdl && sdl[0] == '0');
-        fprintf(stderr, "[cellPad] keyboard and mouse: %s\n",
+        fprintf(stderr, "[cellPad] %s: %s\n",
+                PAD_HAS_HOST_MOUSE ? "keyboard and mouse" : "keyboard input (mouse disabled)",
                 v ? "on" : "off (PS3_KBM=0, PAD_NO_KEYBOARD, or a test run's PS3_PAD_SDL=0; PS3_KBM=1 forces them on)");
         on = v;
     }
@@ -1936,8 +1943,8 @@ static void pad_poll_keys(int merge)
     if (keys[0] | keys[1] | keys[2] | keys[3])
         for (int c = 0; c < PIM_N_CONTROLS; c++)
             if (pim_keys_hit(map, c, keys)) ctl |= 1u << c;
-    int mrx, mry, mouse_axes = 0;
-    pad_poll_mouse(&ctl, &mrx, &mry);   /* drained in every mode: no jump when the mouse comes back */
+    int mrx = -1, mry = -1, mouse_axes = 0;
+    if (PAD_HAS_HOST_MOUSE) pad_poll_mouse(&ctl, &mrx, &mry);
     if (cellPad_host_input_mode() == PAD_MODE_CONTROLLER) { ctl = 0; mrx = mry = -1; }
     else if ((ctl || mrx >= 0 || mry >= 0) && g_ps3_pad_icons.source != 0)
         g_ps3_pad_icons.source = 0;   /* the prompt glyphs: keys and mouse in use */
@@ -2091,6 +2098,7 @@ int cellPad_host_window_event(int ev)
  * (capture off); 2: hold it -- hide the cursor and keep it in the window. */
 int cellPad_host_capture_wanted_now(void)
 {
+    if (!PAD_HAS_HOST_MOUSE) return 0;
     if (!s_cap_focused || !pad_kbm_on() || !cellPad_host_mouse_active() || cellPad_host_overlay_open()) return 0;
     if (!cellPad_host_mouse_capture_setting()) return 1;
     return s_cap_engaged ? 2 : 0;

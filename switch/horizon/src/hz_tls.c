@@ -70,22 +70,78 @@ enum { HZ_THREAD_SLOTS = 160 };
 static Handle hz_thread_handles[HZ_THREAD_SLOTS];
 static uintptr_t hz_thread_entries[HZ_THREAD_SLOTS];
 static uint32_t hz_thread_count;
+/* A short label per remembered thread (guest thread or SPU group name, else its role), so a
+ * profile's per-thread CPU report can say whose time it was. Set by the thread itself. */
+enum { HZ_THREAD_LABEL = 32 };
+static char hz_thread_labels[HZ_THREAD_SLOTS][HZ_THREAD_LABEL];
+static void hz_thread_label_self(const char *label, int replace)
+{
+    const Handle self = threadGetCurHandle();
+    const uint32_t count = hz_thread_count < HZ_THREAD_SLOTS ? hz_thread_count : HZ_THREAD_SLOTS;
+    if (!label || !*label) return;
+    for (uint32_t i = 0; i < count; ++i)
+        if (hz_thread_handles[i] == self) {
+            if (replace || !hz_thread_labels[i][0])
+                snprintf(hz_thread_labels[i], HZ_THREAD_LABEL, "%s", label);
+            return;
+        }
+}
+static uint64_t hz_thread_cpu_ticks(Handle handle)
+{
+    u64 ticks;
+    const u32 info = hosversionAtLeast(13, 0, 0) ? InfoType_ThreadTickCount : InfoType_ThreadTickCountDeprecated;
+    return R_SUCCEEDED(svcGetInfo(&ticks, info, handle, TickCountInfo_Total)) ? ticks : UINT64_MAX;
+}
 /* Where every thread this process started is right now: pc, lr and sp of each (the thread is
  * paused for the read and resumed). Called by the status loop when the game has printed nothing
  * for a while: a hang shows as the same few addresses, which the saved ELF turns into function
  * names. Threads that have ended are skipped (their handle no longer answers). */
+/* hz-0.131 (review 2026-11-20): one thread at a time pauses others. Two pausers could otherwise pause
+ * each other between their own pause and resume calls and both stay suspended for good. Held only around
+ * the pause/read/resume calls, never while logging (a paused thread may hold the log lock). */
+static Mutex s_pause_lock;
 void hz_thread_report(void (*line)(const char *format, ...))
 {
     const uint32_t count = hz_thread_count < HZ_THREAD_SLOTS ? hz_thread_count : HZ_THREAD_SLOTS;
     for (uint32_t i = 0; i < count; ++i) {
         ThreadContext ctx;
         const Handle handle = hz_thread_handles[i];
-        if (R_FAILED(svcSetThreadActivity(handle, ThreadActivity_Paused))) continue;
-        if (R_SUCCEEDED(svcGetThreadContext3(&ctx, handle)))
+        int got = 0;
+        mutexLock(&s_pause_lock);
+        if (R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Paused))) {
+            got = R_SUCCEEDED(svcGetThreadContext3(&ctx, handle));
+            svcSetThreadActivity(handle, ThreadActivity_Runnable);
+        }
+        mutexUnlock(&s_pause_lock);
+        if (got)
             line("[hz] thread %3u pc %016lx lr %016lx sp %016lx x0 %016lx x1 %016lx\n", (unsigned)i,
                  (unsigned long)ctx.pc.x, (unsigned long)ctx.lr, (unsigned long)ctx.sp,
                  (unsigned long)ctx.cpu_gprs[0].x, (unsigned long)ctx.cpu_gprs[1].x);
-        svcSetThreadActivity(handle, ThreadActivity_Runnable);
+    }
+}
+/* hz-0.131: a process-wide memory barrier (spu_coherency.c spu_process_barrier, once per SPU line's first
+ * reservation). Pausing a thread takes its core through the kernel, which drains that core's stores;
+ * the caller itself is skipped. Count and total time are logged at log-spaced counts, so its cost shows. */
+void hz_process_barrier(void)
+{
+    static uint64_t s_calls, s_ticks;
+    const Handle self = threadGetCurHandle();
+    const uint64_t t0 = armGetSystemTick();
+    const uint32_t count = hz_thread_count < HZ_THREAD_SLOTS ? hz_thread_count : HZ_THREAD_SLOTS;
+    mutexLock(&s_pause_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        const Handle h = hz_thread_handles[i];
+        if (h == self) continue;
+        if (R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused)))
+            svcSetThreadActivity(h, ThreadActivity_Runnable);
+    }
+    mutexUnlock(&s_pause_lock);
+    {
+        const uint64_t n = __atomic_add_fetch(&s_calls, 1, __ATOMIC_RELAXED);
+        const uint64_t t = __atomic_add_fetch(&s_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+        if ((n & (n - 1)) == 0 && n >= 16)
+            fprintf(stderr, "[spu-coh] %llu process barrier(s), %.1f ms in total\n", (unsigned long long)n,
+                    (double)armTicksToNs(t) / 1e6);
     }
 }
 /* A sampling profile of the whole process: every 1/rate s each thread is paused, its pc and lr
@@ -101,9 +157,15 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
     const uint64_t period = 1000000000ull / (rate ? rate : 100);
     uint64_t used = 0, header[4];
     FILE *f;
+    /* hz-0.126: kernel CPU time of every thread over the same window. A sample's pc cannot tell a
+     * thread on a core from one that is runnable but waiting for a core; these ticks can. */
+    static uint64_t cpu_start[HZ_THREAD_SLOTS];
+    const uint64_t wall_start = armGetSystemTick();
     samples = malloc(capacity * sizeof *samples);
     if (!samples) return 0;
+    for (uint32_t i = 0; i < count; ++i) cpu_start[i] = hz_thread_cpu_ticks(hz_thread_handles[i]);
     for (uint64_t tick = 0; tick < (uint64_t)seconds * rate; ++tick) {
+        mutexLock(&s_pause_lock);
         for (uint32_t i = 0; i < count && used < capacity; ++i) {
             ThreadContext ctx;
             const Handle handle = hz_thread_handles[i];
@@ -115,7 +177,28 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
             }
             svcSetThreadActivity(handle, ThreadActivity_Runnable);
         }
+        mutexUnlock(&s_pause_lock);
         svcSleepThread(period);
+    }
+    {
+        const uint64_t wall_ms = armTicksToNs(armGetSystemTick() - wall_start) / 1000000ull;
+        uint64_t total_ms = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t end = hz_thread_cpu_ticks(hz_thread_handles[i]);
+            s32 prio = -1;
+            uint64_t ms;
+            if (cpu_start[i] == UINT64_MAX || end == UINT64_MAX || end < cpu_start[i]) continue;
+            ms = armTicksToNs(end - cpu_start[i]) / 1000000ull;
+            total_ms += ms;
+            if (!ms) continue;
+            svcGetThreadPriority(&prio, hz_thread_handles[i]);
+            fprintf(stderr, "[hz-cpu] %s thread %3u prio %2d cpu %6llu ms of %llu ms (%5.1f%%) entry %016lx %s\n",
+                    path, (unsigned)i, (int)prio, (unsigned long long)ms, (unsigned long long)wall_ms,
+                    wall_ms ? 100.0 * (double)ms / (double)wall_ms : 0.0, (unsigned long)hz_thread_entries[i],
+                    hz_thread_labels[i][0] ? hz_thread_labels[i] : "-");
+        }
+        fprintf(stderr, "[hz-cpu] %s total %llu ms of %llu ms = %.2f cores\n", path, (unsigned long long)total_ms,
+                (unsigned long long)wall_ms, wall_ms ? (double)total_ms / (double)wall_ms : 0.0);
     }
     f = fopen(path, "wb");
     if (f) {
@@ -165,6 +248,7 @@ void hz_ppu_thread_named(const char *name)
      * the slash). 58 as for RADG5: busy ~78%, so not ahead of the main thread. */
     const char *p = e && *e ? e : "AK::EventManager:57,CellSpursKernelGroup/1:58";
     const size_t n = name ? strlen(name) : 0;
+    hz_thread_label_self(name, 1);
     if (!n || hz_core_mode != 2) return;
     while (*p) {
         const char *comma = strchr(p, ',');
@@ -189,6 +273,7 @@ void hz_place_self(int role)
     static const int defaults[5] = {58, 58, -1, -1, -1};
     const char *e;
     int prio;
+    if (role >= 0 && role <= 4) hz_thread_label_self(names[role] + 8, 0);
     if (role < 0 || role > 4 || hz_core_mode != 2) return;
     e = getenv(names[role]);
     prio = e && *e ? atoi(e) : defaults[role];

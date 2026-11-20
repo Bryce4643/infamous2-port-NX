@@ -189,6 +189,11 @@ static void swap_components(u8* d, const u8* s, u32 n, u32 width)
             d[c * width + b] = s[c * width + (width - 1u - b)];
 }
 
+static inline void argb_to_rgba(u8* d, const u8* s)
+{
+    d[0] = s[1]; d[1] = s[2]; d[2] = s[3]; d[3] = s[0];
+}
+
 /* One source texel at `s` to one host texel at `d`, which receives
  * tl->dst_bytes_per_texel bytes. */
 static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
@@ -201,7 +206,7 @@ static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
             d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
         } else {
             /* guest A,R,G,B -> host R,G,B,A */
-            d[0] = s[1]; d[1] = s[2]; d[2] = s[3]; d[3] = s[0];
+            argb_to_rgba(d, s);
         }
         if (tl->base_format == 0x9E) d[3] = 255;
         return;
@@ -285,7 +290,6 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
         return;
     }
 
-    const u32 l2w = rsx_log2_ceil(w), l2h = rsx_log2_ceil(h);
     const u32 sbpp = tl->bytes_per_texel, dbpp = tl->dst_bytes_per_texel;
 
     /* R8 and R8G8 reach the host byte for byte. A linear one is then a
@@ -300,16 +304,37 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
         return;
     }
 
-    /* Morton order interleaves the low bits of x and y, so a swizzled image
-     * has to be walked texel by texel; so does anything the host cannot take
-     * as stored. */
+    if (tl->swizzled) {
+        const u32 l2w = rsx_log2_ceil(w), l2h = rsx_log2_ceil(h);
+        const u32 xmask = rsx_swizzle_offset((1u << l2w) - 1u, 0, l2w, l2h);
+        const u32 ymask = rsx_swizzle_offset(0, (1u << l2h) - 1u, l2w, l2h);
+        /* Subtracting the lane mask propagates a carry across the gaps between
+         * Morton bits. The masks also include the linear tail of rectangular levels. */
+        u32 ybits = 0;
+        for (u32 y = 0; y < h; y++) {
+            u8* drow = d + (size_t)y * dst_pitch;
+            u32 xbits = 0;
+            for (u32 x = 0; x < w; x++) {
+                const u8* s = src + (size_t)(xbits | ybits) * sbpp;
+                decode_texel(tl, s, drow + (size_t)x * dbpp, argb_as_rgba);
+                xbits = (xbits - xmask) & xmask;
+            }
+            ybits = (ybits - ymask) & ymask;
+        }
+        return;
+    }
     for (u32 y = 0; y < h; y++) {
         u8* drow = d + (size_t)y * dst_pitch;
-        for (u32 x = 0; x < w; x++) {
-            const u8* s = tl->swizzled
-                ? src + (size_t)rsx_swizzle_offset(x, y, l2w, l2h) * sbpp
-                : src + (size_t)y * tl->row_bytes + (size_t)x * sbpp;
-            decode_texel(tl, s, drow + (size_t)x * dbpp, argb_as_rgba);
+        const u8* srow = src + (size_t)y * tl->row_bytes;
+        if (tl->base_format == 0x85 && !argb_as_rgba) {
+            for (u32 x = 0; x < w; x++)
+                argb_to_rgba(drow + (size_t)x * 4, srow + (size_t)x * 4);
+        } else if (tl->fmt == RSX_TEXFMT_R16) {
+            for (u32 x = 0; x < w; x++)
+                swap_components(drow + (size_t)x * 2, srow + (size_t)x * 2, 1, 2);
+        } else {
+            for (u32 x = 0; x < w; x++)
+                decode_texel(tl, srow + (size_t)x * sbpp, drow + (size_t)x * dbpp, argb_as_rgba);
         }
     }
 }

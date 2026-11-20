@@ -24,7 +24,9 @@ else()
 endif()
 # -fno-math-errno: fma / sqrt / sqrtf become the FMADD / FSQRT instructions instead of libm calls (the same
 # results; about 3,100 call sites in the build). The game never reads the C errno of a math call.
-set(_common "--target=aarch64-none-elf --sysroot=${DKP}/devkitA64/aarch64-none-elf --no-default-config -march=armv8-a+crc+crypto -mtune=cortex-a57 -fno-math-errno -fPIE -D__SWITCH__ -isystem ${HZ}/include -include ${HZ}/horizon_pre.h -isystem ${DKP}/libnx/include -isystem ${DKP}/portlibs/switch/include")
+# -fdirect-access-external-data (hz-0.128): one static PIE, so globals are reached PC-relative instead of
+# through a GOT slot (lifted ppu_recomp_007.cpp: 33,988 GOT load pairs -> 0). Functions and --wrap are unaffected.
+set(_common "--target=aarch64-none-elf --sysroot=${DKP}/devkitA64/aarch64-none-elf --no-default-config -march=armv8-a+crc+crypto -mtune=cortex-a57 -fno-math-errno -fPIE -fdirect-access-external-data -D__SWITCH__ -isystem ${HZ}/include -include ${HZ}/horizon_pre.h -isystem ${DKP}/libnx/include -isystem ${DKP}/portlibs/switch/include")
 set(CMAKE_C_FLAGS_INIT   "${_common}")
 set(CMAKE_CXX_FLAGS_INIT "${_common} -isystem ${DKP}/devkitA64/aarch64-none-elf/include/c++/${_gccv} -isystem ${DKP}/devkitA64/aarch64-none-elf/include/c++/${_gccv}/aarch64-none-elf")
 # glslang cross-built for the Switch (switch/scripts/glslang.sh -> deps/glslang-install-switch): the guest

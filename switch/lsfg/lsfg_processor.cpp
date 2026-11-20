@@ -2,8 +2,8 @@
 //
 // The SDK presenter hands every final presentation of the game's swapchain to this adapter
 // through the engine-owned C presentation port. The frame on screen after FSR, upscale and UI is
-// captured into the backend's alternating source images, the backend generates one intermediate
-// frame, and that generated frame is presented before the real one is put back and presented.
+// captured into the backend's alternating source images, the backend generates the requested intermediate
+// frames and presents them in order before the captured real image.
 //
 // Only one swapchain image is acquired at a time: Horizon's WSI allows a single acquired framebuffer,
 // so the generated frame is presented first and the image for the real frame is acquired afterwards,
@@ -40,6 +40,7 @@
 #include <lsfg-vk-common/vulkan/vulkan.hpp>
 
 #include "frame_history.h"
+#include "output_sequence.h"
 
 namespace rsx::lsfg {
 namespace {
@@ -50,8 +51,6 @@ using Clock = std::chrono::steady_clock;
 constexpr uint64_t kFramesPerSummary = 300;
 // Frame slots: one original present uses exactly one, and only original presents touch them.
 constexpr size_t kFrameSlotCount = 3;
-// The backend generates one intermediate frame per pair of source images.
-constexpr size_t kGeneratedFrameCount = 1;
 // The backend alternates between two source images.
 constexpr size_t kSourceImageCount = 2;
 
@@ -163,30 +162,34 @@ class OwnedSemaphore {
   vk::Semaphore semaphore_;
 };
 
-// A swapchain image's per-slot resources. Only original presents touch these, one at a time.
-struct FrameSlot {
-  FrameSlot(const vk::Vulkan& vulkan, const FailFatallyCallback& fail_fatally)
-      : capture(vulkan, fail_fatally), restore(vulkan, fail_fatally), acquire(vulkan) {}
-
-  // The capture and, later in the same frame, the restore. They are separate command buffers and
-  // fences: the restore must not have to wait for the generation dispatch on the CPU.
-  CommandSlot capture;
-  CommandSlot restore;
-  // Acquisition for the image the restore frame goes into. Its previous restore waits on it, so it
-  // is only reused once that restore completed.
+// The fence protects both the command buffer and the semaphore consumed by that submission.
+struct CopySlot {
+  CopySlot(const vk::Vulkan& vulkan, const FailFatallyCallback& fail_fatally)
+      : copy(vulkan, fail_fatally), acquire(vulkan) {}
+  CommandSlot copy;
   OwnedSemaphore acquire;
-  // The image index this slot last acquired for a restore, so the next restore knows its layout.
-  uint32_t restored_image = 0;
+};
+
+struct FrameSlot {
+  FrameSlot(const vk::Vulkan& vulkan, const FailFatallyCallback& fail_fatally, unsigned multiplier)
+      : capture(vulkan, fail_fatally) {
+    // Each output after the first has its own submission. Recording the next copy need not
+    // block the CPU on the preceding output's command fence.
+    for (unsigned i = 1; i < multiplier; ++i)
+      copies.push_back(std::make_unique<CopySlot>(vulkan, fail_fatally));
+  }
+  CommandSlot capture;
+  std::vector<std::unique_ptr<CopySlot>> copies;
 };
 
 // The backend context for one connection, from Configure to Reset.
 class BackendConnection {
  public:
   BackendConnection(lsfgvk::backend::Instance& instance, VkDevice device, VkSwapchainKHR swapchain,
-                    VkExtent2D extent, VkExtent2D hud_corner)
+                    VkExtent2D extent, VkExtent2D hud_corner, unsigned output_multiplier)
       : swapchain_(swapchain), extent_(extent), hud_corner_(hud_corner), instance_(instance) {
     context_ = &instance_.openLocalContext(extent.width, extent.height, false, 1.0f / kFlowScale,
-                                           true, kGeneratedFrameCount);
+                                           true, output_multiplier - 1);
     const vk::Vulkan& vulkan_instance = instance_.vulkan();
     uint32_t image_count = 0;
     VkResult result =
@@ -325,7 +328,9 @@ class LsfgProcessor final {
                                uint32_t source_index);
   VkResult SubmitCapture(FrameSlot& slot, uint32_t image_index, uint32_t source_index,
                          bool should_generate, std::vector<VkSemaphore> original_waits);
-  VkResult SubmitRestore(FrameSlot& slot);
+  VkResult SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfoKHR& original,
+                                VkImage image_to_copy, VkImage real_source);
+  void CopyHudCorner(vk::CommandBuffer& commands, VkImage real_source, VkImage output);
 
   bool ConfigureConnection(const Description& description);
   bool ValidateDescription(const Description& description, std::string& reason) const;
@@ -477,11 +482,13 @@ bool LsfgProcessor::ConfigureConnection(const Description& description) {
           borrowed, std::filesystem::path(context_.options.shader_dll_path), false);
       connection_ = std::make_unique<BackendConnection>(*backend_, context_.handles.device,
                                                         description.swapchain,
-                                                        description.swapchain_extent, description.hud_corner);
+                                                        description.swapchain_extent, description.hud_corner,
+                                                        context_.options.output_multiplier);
       for (size_t index = 0; index < kFrameSlotCount; ++index) {
-        slots_.push_back(std::make_unique<FrameSlot>(backend_->vulkan(), fail_fatally_));
+        slots_.push_back(std::make_unique<FrameSlot>(backend_->vulkan(), fail_fatally_,
+                                                    context_.options.output_multiplier));
       }
-      // One output semaphore per swapchain image, for each of the two presentations of a frame.
+      // Index present semaphores by acquired image, so reuse follows swapchain reacquisition.
       for (size_t index = 0; index < description.swapchain_images->size(); ++index) {
         capture_output_.push_back(std::make_unique<OwnedSemaphore>(backend_->vulkan()));
         restore_output_.push_back(std::make_unique<OwnedSemaphore>(backend_->vulkan()));
@@ -518,9 +525,9 @@ bool LsfgProcessor::ConfigureConnection(const Description& description) {
 
   char line[192];
   std::snprintf(line, sizeof(line),
-                "[LSFG] enabled: 2x, motion %.0f%%, performance mode, %ux%u output, %u swapchain "
+                "[LSFG] enabled: %ux, motion %.0f%%, performance mode, %ux%u output, %u swapchain "
                 "images",
-                kFlowScale * 100.0f, description.swapchain_extent.width,
+                context_.options.output_multiplier, kFlowScale * 100.0f, description.swapchain_extent.width,
                 description.swapchain_extent.height,
                 unsigned(description.swapchain_images->size()));
   Log(line);
@@ -669,42 +676,28 @@ VkResult LsfgProcessor::PresentInterpolated(
     return PresentToQueue(capture_present);
   }
 
-  // The generated frame goes on screen first: Horizon allows one acquired image at a time, so the
-  // real frame's image is acquired only after this present has consumed its own semaphore.
-  const VkResult generated_result = PresentToQueue(capture_present);
-  if (generated_result != VK_SUCCESS && generated_result != VK_SUBOPTIMAL_KHR) {
-    // Nothing was generated on screen and the original wait has been consumed; the SDK maps this to
-    // a reconnect, and the real image was never restored, so there is nothing further to present.
-    return generated_result;
-  }
-  // Counted as soon as the generated frame reached the host, even if the restore below fails.
-  counters_.generated_presents += 1;
-  if (!has_logged_generated_) {
-    has_logged_generated_ = true;
-    char line[128];
-    std::snprintf(line, sizeof(line), "[LSFG] first generated frame presented at %ux%u",
-                  connection_->extent().width, connection_->extent().height);
-    Log(line);
-  }
-
-  result = SubmitRestore(slot);
-  if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-    // The acquisition failed before a second image existed: report it so the SDK reconnects. No
-    // restore resource is in flight in that case; SubmitRestore is fatal for anything else.
-    return result;
-  }
-  const bool is_acquire_suboptimal = result == VK_SUBOPTIMAL_KHR;
-
-  const VkSemaphore restore_output = restore_output_[slot.restored_image]->handle();
-  VkPresentInfoKHR real_present = original_present_info;
-  real_present.pImageIndices = &slot.restored_image;
-  real_present.pWaitSemaphores = &restore_output;
-  real_present.waitSemaphoreCount = 1;
-  const VkResult real_result = PresentToQueue(real_present);
-  if (real_result == VK_SUCCESS && (generated_result == VK_SUBOPTIMAL_KHR || is_acquire_suboptimal)) {
-    return VK_SUBOPTIMAL_KHR;
-  }
-  return real_result;
+  const VkImage real_source = connection_->source_image(source_index);
+  return PresentOutputSequence(context_.options.output_multiplier, [&](unsigned index) {
+    // The original acquisition already holds destination zero. Subsequent outputs each
+    // acquire one image after the preceding present, as required by the Horizon WSI.
+    const VkResult presented = index == 0
+        ? PresentToQueue(capture_present)
+        : SubmitCopyAndPresent(*slot.copies[index - 1], original_present_info,
+                               connection_->destination_image(index), real_source);
+    if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) {
+      ++counters_.generated_presents;
+      if (!has_logged_generated_) {
+        has_logged_generated_ = true;
+        char line[128];
+        std::snprintf(line, sizeof(line), "[LSFG] first generated frame presented at %ux%u",
+                      connection_->extent().width, connection_->extent().height);
+        Log(line);
+      }
+    }
+    return presented;
+  }, [&]() {
+    return SubmitCopyAndPresent(*slot.copies.back(), original_present_info, real_source, real_source);
+  });
 }
 
 VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
@@ -778,20 +771,7 @@ VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
          ImageBarrier(swapchain_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
-    // Keep the text from the real frame sharp when the numeric values change.
-    const VkExtent2D corner = connection_->hud_corner();
-    if (corner.width && corner.height) {
-      commands.blitImage(vulkan_instance,
-          {ImageBarrier(source, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-           ImageBarrier(swapchain_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)},
-          {source, swapchain_image}, corner,
-          {ImageBarrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-           ImageBarrier(swapchain_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
-    }
+    CopyHudCorner(commands, source, swapchain_image);
   }
   commands.end(vulkan_instance);
 
@@ -803,10 +783,28 @@ VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
   return VK_SUCCESS;
 }
 
-VkResult LsfgProcessor::SubmitRestore(FrameSlot& slot) {
+void LsfgProcessor::CopyHudCorner(vk::CommandBuffer& commands, VkImage real_source, VkImage output) {
+  // Keep the text from the real frame sharp when the numeric values change.
+  const VkExtent2D corner = connection_->hud_corner();
+  if (corner.width && corner.height) {
+    commands.blitImage(*vulkan_,
+        {ImageBarrier(real_source, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+         ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)},
+        {real_source, output}, corner,
+        {ImageBarrier(real_source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+         ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
+  }
+}
+
+VkResult LsfgProcessor::SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfoKHR& original,
+                                             VkImage source, VkImage real_source) {
   // The restore frame's image is acquired outside the queue lock: waiting for an image while holding
   // the queue lock would stall the renderer that has to present the frame releasing it.
-  slot.restore.Prepare();
+  slot.copy.Prepare();
   uint32_t restored_image = 0;
   const VkResult acquired =
       vulkan_->df().AcquireNextImageKHR(context_.handles.device, connection_->swapchain(),
@@ -820,14 +818,12 @@ VkResult LsfgProcessor::SubmitRestore(FrameSlot& slot) {
   if (restored_image >= connection_->images().size()) {
     FailFatally("acquiring a swapchain image index out of range", VK_ERROR_UNKNOWN);
   }
-  slot.restored_image = restored_image;
 
   const vk::Vulkan& vulkan_instance = *vulkan_;
-  const VkImage source = connection_->source_image(uint32_t((submitted_dispatches_ - 1) & 1u));
   const VkImage restored = connection_->images()[restored_image];
   const VkExtent2D extent = connection_->extent();
 
-  vk::CommandBuffer& commands = slot.restore.command_buffer();
+  vk::CommandBuffer& commands = slot.copy.command_buffer();
   commands.begin(vulkan_instance);
   commands.insertBarriers(
       vulkan_instance,
@@ -835,23 +831,29 @@ VkResult LsfgProcessor::SubmitRestore(FrameSlot& slot) {
       // so both are the previous accesses this blit reads after.
       {ImageBarrier(source,
                     VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
-                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
        ImageBarrier(restored, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
   commands.blitImage(
       vulkan_instance, {}, {source, restored}, extent,
-      {ImageBarrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+      {ImageBarrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
        ImageBarrier(restored, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
+  if (source != real_source) CopyHudCorner(commands, real_source, restored);
   commands.end(vulkan_instance);
 
-  slot.restore.Submit(context_.with_queue, {slot.acquire.handle()},
-                      {restore_output_[slot.restored_image]->handle()});
-  // SUBOPTIMAL survives to the present result; the restore itself did submit.
-  return acquired;
+  slot.copy.Submit(context_.with_queue, {slot.acquire.handle()},
+                      {restore_output_[restored_image]->handle()});
+  const VkSemaphore output = restore_output_[restored_image]->handle();
+  VkPresentInfoKHR present = original;
+  present.pImageIndices = &restored_image;
+  present.pWaitSemaphores = &output;
+  present.waitSemaphoreCount = 1;
+  const VkResult presented = PresentToQueue(present);
+  return presented == VK_SUCCESS ? acquired : presented;
 }
 
 void LsfgProcessor::ResetInternal() {
@@ -964,6 +966,10 @@ void LsfgProcessor::FailFatally(const char* reason, VkResult result) const noexc
 #include <cstring>
 #include <unistd.h>
 
+#ifndef HZ_LSFG_ASSET_DIR
+#define HZ_LSFG_ASSET_DIR "sdmc:/switch/infamous2-port/lsfg"
+#endif
+
 struct rsx_present_processor {
     std::unique_ptr<rsx::lsfg::LsfgProcessor> implementation;
 };
@@ -974,7 +980,7 @@ extern "C" int rsx_present_processor_requested(void) {
 extern "C" rsx_present_processor *rsx_present_processor_create(
     const rsx_present_device *device, const rsx_present_swapchain *swapchain) {
     if (!device || !swapchain || !rsx_present_processor_requested()) return nullptr;
-    constexpr const char *dll = "sdmc:/switch/infamous2-port/lsfg/Lossless.dll";
+    constexpr const char *dll = HZ_LSFG_ASSET_DIR "/Lossless.dll";
     if (access(dll, R_OK) != 0) {
         if (device->log) device->log("[LSFG] disabled: Lossless.dll is missing or unreadable");
         return nullptr;
@@ -986,8 +992,9 @@ extern "C" rsx_present_processor *rsx_present_processor_create(
         rsx::lsfg::DeviceContext context;
         context.handles = {device->instance, device->physical_device, device->device,
             device->queue_family, device->queue, device->get_instance_proc_addr, device->get_device_proc_addr};
+        context.options.output_multiplier = rsx::lsfg::OutputMultiplier(std::getenv("PS3RECOMP_LSFG_MULTIPLIER"));
         context.options.shader_dll_path = dll;
-        context.options.pipeline_cache_path = "sdmc:/switch/infamous2-port/lsfg/pipeline-cache.bin";
+        context.options.pipeline_cache_path = HZ_LSFG_ASSET_DIR "/pipeline-cache.bin";
         const VkQueue queue = device->queue;
         // The renderer's present owner serializes this entire transaction with queue work.
         context.with_queue = [queue](const rsx::lsfg::QueueOperation &operation) { return operation(queue); };

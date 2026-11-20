@@ -24,6 +24,7 @@
 #ifndef SPU_JOBREC_H
 #define SPU_JOBREC_H
 
+#include "spu_vis.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -35,7 +36,13 @@ struct spu_context;
 #define SPU_JOBREC_RECORD 1
 #define SPU_JOBREC_REPLAY 2
 #define SPU_JOBREC_STATS  4
-extern volatile int g_spu_jobrec_mode;
+#define SPU_JOBREC_POLICY 8   /* PS3_POLICYREC=<dir>: the policy module's own windows between two job calls (spu_policyrec.inc) */
+extern SPU_HIDDEN volatile int g_spu_jobrec_mode;
+
+/* PS3_SPURS_NATIVE_JOBS (libs/spurs/spurs_native.c): nonzero makes spu_indirect_branch route every WWS job call
+ * through spu_jobrec_job_call (timing + command-shape probe only) WITHOUT switching on the per-operation
+ * recorder hooks above (those cost 2-3% of the CPU when g_spu_jobrec_mode is nonzero). 0 when the variable is unset. */
+extern SPU_HIDDEN volatile int g_spu_spursnat;
 
 /* spu_indirect_branch: a job call is run (wrapped) here; 1 = done, the caller returns. */
 int spu_jobrec_job_call(struct spu_context* ctx);

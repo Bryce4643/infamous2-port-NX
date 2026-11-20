@@ -846,7 +846,15 @@ static int j204_main(spu_context* ctx)
         if ((j->fallback & FB_EA) && nl++ < 6)
             fprintf(stderr, "[j204] EA fallback: 0x%08X size 0x%X (type %u)\n", j->bad_ea, j->bad_size, R32(j->IN1 + 4));
         if (s_dbg && nl++ < 40) fprintf(stderr, "[j204] declined: reasons 0x%X type %u\n", j->fallback, R32(j->IN1 + 4));
-        (void)s_why;
+        {   /* hz-0.131 (audit): the reasons were counted and thrown away; print them at log-spaced counts */
+            static unsigned s_declines;
+            const unsigned n = __atomic_add_fetch(&s_declines, 1, __ATOMIC_RELAXED);
+            if ((n & (n - 1)) == 0) {
+                fprintf(stderr, "[j204] %u decline(s) so far, by reason bit:", n);
+                for (int i = 0; i < 16; i++) if (s_why[i]) fprintf(stderr, " b%d=%u", i, s_why[i]);
+                fprintf(stderr, " (last type %u)\n", R32(j->IN1 + 4));
+            }
+        }
         return 0;
     }
     const uint32_t out = j->out;

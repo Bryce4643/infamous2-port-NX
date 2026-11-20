@@ -4,12 +4,13 @@
  * decides (PS3_SPU_SLOT_VERIFY) and reports. */
 #ifndef SPU_SLOT_VERIFY_H
 #define SPU_SLOT_VERIFY_H
+#include "spu_vis.h"
 #include <stdint.h>
 #include <string.h>
 #include "spu_context.h"
 
-extern uint8_t* vm_base;
-extern int g_spu_slot_verify;   /* PS3_SPU_SLOT_VERIFY, default 1 */
+extern SPU_HIDDEN uint8_t* vm_base;
+extern SPU_HIDDEN int g_spu_slot_verify;   /* PS3_SPU_SLOT_VERIFY, default 1 */
 int spu_resident_slot_stale(spu_context* ctx, unsigned slot, uint32_t pc);
 
 /* Caller has checked pc - lsa < size for this slot. */

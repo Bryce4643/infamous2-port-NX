@@ -26,6 +26,17 @@
 #define HZ_APP "sdmc:/switch/infamous2-port"
 #include <hz_build.h>
 #include <hz_fps_hud.h>
+#ifdef HZ_RENDERER_PGO
+int hz_renderer_pgo_checkpoint(const char *path);
+static void checkpoint_renderer(unsigned seconds)
+{
+    static unsigned slot;
+    static const char *paths[] = {HZ_APP "/logs/renderer-a.profraw", HZ_APP "/logs/renderer-b.profraw"};
+    int saved = hz_renderer_pgo_checkpoint(paths[slot]);
+    fprintf(stderr, "[renderer-pgo] t=%us %s %s\n", seconds, saved ? "saved" : "failed", paths[slot]);
+    if (saved) slot ^= 1;
+}
+#endif
 
 int __real_main(int argc, char **argv);
 int __real_pthread_attr_setstacksize(pthread_attr_t *attr, size_t size);
@@ -363,17 +374,74 @@ static void default_environment(void)
     };
     for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; ++i) setenv(defaults[i][0], defaults[i][1], 1);
 }
+/* hz-0.131 (audit 2026-11-20): settings in env.txt that nothing reads. run92-94 had PS3_EDGE_MEMO,
+ * PS3_EDGE_SKIN and PS3_EDGE_MEMO_STAT, which no code asks for, so the feature they describe was not
+ * there and nobody knew. Every getenv name is recorded (linked with --wrap=getenv) until the report
+ * at t=60 s, which names each env.txt key never asked for. After the report getenv is plain again. */
+enum { HZ_ENV_KEYS = 160, HZ_ENV_SEEN = 1024, HZ_ENV_NAME = 48 };
+static char s_env_keys[HZ_ENV_KEYS][HZ_ENV_NAME];
+static int s_env_key_n;
+static struct { uint32_t tag; char name[HZ_ENV_NAME]; } s_env_seen[HZ_ENV_SEEN];
+static volatile int s_env_report_done;
+char *__real_getenv(const char *name);
+static uint32_t hz_env_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h | 1u;   /* 0 = empty slot */
+}
+static int hz_env_seen(const char *name)
+{
+    const uint32_t h = hz_env_hash(name);
+    for (uint32_t i = 0, k = h; i < HZ_ENV_SEEN; ++i, ++k) {
+        const uint32_t t = __atomic_load_n(&s_env_seen[k % HZ_ENV_SEEN].tag, __ATOMIC_ACQUIRE);
+        if (!t) return 0;
+        if (t == h && !strncmp(s_env_seen[k % HZ_ENV_SEEN].name, name, HZ_ENV_NAME - 1)) return 1;
+    }
+    return 0;
+}
+static Mutex s_env_seen_lock;
+char *__wrap_getenv(const char *name)
+{
+    if (!s_env_report_done && name && *name && !hz_env_seen(name)) {
+        const uint32_t h = hz_env_hash(name);
+        mutexLock(&s_env_seen_lock);   /* inserts only (a name's first lookup); lookups stay lock-free */
+        if (!hz_env_seen(name))
+            for (uint32_t i = 0, k = h; i < HZ_ENV_SEEN; ++i, ++k)
+                if (!s_env_seen[k % HZ_ENV_SEEN].tag) {
+                    snprintf(s_env_seen[k % HZ_ENV_SEEN].name, HZ_ENV_NAME, "%s", name);
+                    __atomic_store_n(&s_env_seen[k % HZ_ENV_SEEN].tag, h, __ATOMIC_RELEASE);
+                    break;
+                }
+        mutexUnlock(&s_env_seen_lock);
+    }
+    return __real_getenv(name);
+}
+static void hz_env_report_unread(unsigned seconds)
+{
+    int unread = 0;
+    for (int i = 0; i < s_env_key_n; ++i)
+        if (!hz_env_seen(s_env_keys[i])) {
+            ++unread;
+            fprintf(stderr, "[hz-env] env.txt sets %s but nothing has read it by t=%us: a typo, a feature not in "
+                    "this build, or read later\n", s_env_keys[i], seconds);
+        }
+    fprintf(stderr, "[hz-env] %d of %d env.txt setting(s) unread at t=%us\n", unread, s_env_key_n, seconds);
+    s_env_report_done = 1;
+}
 static int file_environment(void)   /* env.txt: KEY=VALUE per line, # comments; returns how many were set */
 {
     char line[512];
     int count = 0;
     FILE *f = fopen(HZ_APP "/env.txt", "r");
     if (!f) return 0;
+    s_env_key_n = 0;
     while (fgets(line, sizeof line, f)) {
         char *eq, *end = line + strlen(line);
         while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = 0;
         if (!line[0] || line[0] == '#' || !(eq = strchr(line, '='))) continue;
         *eq = 0;
+        if (s_env_key_n < HZ_ENV_KEYS) snprintf(s_env_keys[s_env_key_n++], HZ_ENV_NAME, "%s", line);
         if (setenv(line, eq + 1, 1) == 0) ++count;
     }
     fclose(f);
@@ -389,6 +457,9 @@ __attribute__((constructor(102))) static void hz_environment_early(void)
 {
     default_environment();
     s_env_from_file = file_environment();
+#if defined(HZ_RENDERER_PGO) || defined(HZ_RENDERER_PROFILE_USE)
+    setenv("PS3RECOMP_LSFG_MULTIPLIER", "3", 1);
+#endif
 }
 static unsigned long long env_number(const char *name, unsigned long long fallback)
 {
@@ -692,9 +763,18 @@ int __wrap_main(int argc, char **argv)
     }
     pthread_attr_destroy(&attr);
 
+#ifdef HZ_RENDERER_PGO
+    unsigned next_checkpoint = 30;
+#endif
     start = armGetSystemTick();
     while (appletMainLoop()) {
         const unsigned seconds = (unsigned)(armTicksToNs(armGetSystemTick() - start) / 1000000000ull);
+#ifdef HZ_RENDERER_PGO
+        if (seconds >= next_checkpoint) {
+            checkpoint_renderer(seconds);
+            next_checkpoint = seconds + 30;
+        }
+#endif
         const int done = __atomic_load_n(&s_game_done, __ATOMIC_ACQUIRE);
         const int request = __atomic_load_n(&hz_screen_request, __ATOMIC_ACQUIRE);
         padUpdate(&pad);
@@ -768,6 +848,7 @@ int __wrap_main(int argc, char **argv)
                         (unsigned long long)hz_audio_stats[1], (unsigned long long)hz_audio_stats[2],
                         (unsigned long long)hz_pthread_stats[0], (unsigned long long)hz_pthread_stats[1], (unsigned long long)hz_pthread_stats[2]);
         }
+        if (seconds >= 60 && !s_env_report_done) hz_env_report_unread(seconds);
         /* MINUS and PLUS held together: write where every thread is right now (the "it looks
          * stuck" button; at most 8 reports a run). The quiet-log trigger of hz-0.8 never fired:
          * something always prints. */
@@ -823,6 +904,9 @@ int __wrap_main(int argc, char **argv)
         svcSleepThread(100000000ull);
     }
     fflush(stdout); fflush(stderr);
+#ifdef HZ_RENDERER_PGO
+    checkpoint_renderer((unsigned)(armTicksToNs(armGetSystemTick() - start) / 1000000000ull));
+#endif
     if (!s_quiet) flush_logs();
     text_console_stop();
     return s_game_result;

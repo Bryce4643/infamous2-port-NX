@@ -41,6 +41,7 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
 #include "ppu_recomp.h"
+#include "ppu_mm_gate.h"   /* the PPU_MM gate snapshot (PPU_MM_GATE lifts read it at every function entry) */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/ps3_limits.h"   /* PS3RECOMP_LIMITS: runtime gauges */
 #include "ps3emu/ps3_hitchcatch.h"   /* PS3RECOMP_HITCHCATCH: the frozen-frame sampler */
@@ -2088,9 +2089,8 @@ static void ww_arm_inline_window(uint32_t ww)
     g_ww_lo = ww & ~15u;
     g_ww_hi = (ww & ~15u) + len;
 }
-static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra)
+static void barrier_watch_hit_active(uint32_t a, uint32_t v, int width, void* ra)
 {
-    if (__builtin_expect(!vm_diag() && !g_barrier_sync_watch, 1)) return;
     /* PPU_WVAL=<hexvalue>: log every PPU store that WRITES this value, wherever
      * it lands. PPU_WWATCH answers "who writes this address"; when a bad value is
      * copied from node to node down a list, that only ever catches the copy.
@@ -2212,6 +2212,14 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
     }
 }
 
+/* Keep the inactive check at the store site. The trace body otherwise spills
+ * six register pairs just to check that both watches are off on AArch64. */
+static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra)
+{
+    if (__builtin_expect(vm_diag() || g_barrier_sync_watch, 0))
+        barrier_watch_hit_active(a, v, width, ra);
+}
+
 /* The inline store fast path (ppu_recomp.h) stored to a line that is now
  * reserved: VM_WRITE_COH's second half, under the line lock. */
 extern "C" void ppu_store_coh_notify(uint32_t ea, uint32_t n)
@@ -2274,9 +2282,30 @@ static inline void ppu_toc_note_write(uint32_t ea, uint32_t n)
     if (__builtin_expect(ea - (s_toc_lo - n + 1u) < s_toc_n + n - 1u, 0)) ppu_toc_write_hit(ea, n);
 }
 
+/* The PPU_MM gate snapshot (ppu_mm_gate.h): what a PPU_MM_GATE lift's functions copy at entry.
+ * Zero until ppu_mm_gate_refresh() ran, which means every guest load takes the out-of-line
+ * accessor (the reference semantics), so a missed refresh costs speed, never correctness. */
+extern "C" { ppu_mm_gate g_ppu_mm_gate; }
+extern "C" uint32_t ppu_hle_inject_base;
+extern "C" void ppu_mm_gate_refresh(void)
+{
+    const ppu_mm_gate g = ppu_mm_gate_compute(vm_base, vm_inline_ok, ppu_vm_size, ppu_hle_inject_base);
+    /* span last and with release: a reader that sees the new span sees the new base and poll word */
+    __atomic_store_n(&g_ppu_mm_gate.span, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ppu_mm_gate.vb, g.vb, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ppu_mm_gate.poll, g.poll, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ppu_mm_gate.span, g.span, __ATOMIC_RELEASE);
+}
+/* The gate against a fresh computation from the live globals: 0 = they agree.  For tests and
+ * diagnostics; a lifted function's copy is only as current as the last refresh. */
+extern "C" int ppu_mm_gate_check(void)
+{
+    const ppu_mm_gate g = ppu_mm_gate_compute(vm_base, vm_inline_ok, ppu_vm_size, ppu_hle_inject_base);
+    return g.vb != g_ppu_mm_gate.vb || g.span != g_ppu_mm_gate.span || g.poll != g_ppu_mm_gate.poll;
+}
+
 /* Both, before any guest code runs (ppu_run). */
 extern "C" void spu_coh_pmap_init(uint32_t lo, uint32_t hi, uint32_t wlo, uint32_t whi);
-extern "C" uint32_t ppu_hle_inject_base;
 static void ppu_mem_fast_init(void)
 {
     static int done = 0;
@@ -2457,7 +2486,7 @@ void vm_write8 (uint64_t a, uint8_t  v) { barrier_watch_hit((uint32_t)a, v, 1, _
 void vm_write16(uint64_t a, uint16_t v) { barrier_watch_hit((uint32_t)a, v, 2, __builtin_return_address(0)); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
     v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); }
 #ifdef __SWITCH__
-extern "C" void cellGcm_route_put_written(void);
+extern "C" void hz_fifo_guest_put(void);
 #endif
 void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, __builtin_return_address(0)); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
 #ifdef _WIN32
@@ -2469,7 +2498,7 @@ void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, _
       v = __builtin_bswap32(v); VM_WRITE_COH(a, &v, 4);
 #ifdef __SWITCH__
       if (__builtin_expect((uint32_t)a == VM_HLE_INJECT_BASE + 0x2000u, 0))
-          cellGcm_route_put_written();
+          hz_fifo_guest_put();
 #endif
       /* Raw SPU problem state: run control, mailboxes and signal notification
        * have side effects. The plain store above still happens -- the registers
@@ -2841,6 +2870,9 @@ extern "C" void ppu_hook_call(ppu_context* ctx, ppu_hook_body body)
         tf((void*)ctx);
     }
 }
+/* PS3_MAIN_SCAN_NATIVE (ppu-scan, 2026-11-20): native bodies for the main thread's job-status scan, through the hook
+ * slots above (include/ps3emu/ppu_hooks.h): func_0038ABF8, 00032F24, 00323D8C, 0029A8EC. */
+#include "ppu_scan_native.h"
 
 /* Bridge the lifter-emitted function_table[] (declared in ppu_recomp.h) into the
  * address->function hash map. The host boot harness calls this once at startup. */
@@ -3204,6 +3236,12 @@ static int icall_fast_ok(void)
         if (getenv(e)) return 0;
     return 1;
 }
+/* Everything but the fast path below: the dispatch diagnostics, with their 19-register scratch copy and
+ * message buffer.  It used to share ps3_indirect_call's frame, so every indirect call -- the common one
+ * included -- saved five register pairs and carved a 560-byte frame it never used (ppu-gate, 2026-11-19;
+ * run91: ps3_indirect_call was 3% of the main thread's busy samples, 43% of them in that prologue and
+ * epilogue).  A tail call, so the slow path runs exactly as it did, entered from the same place. */
+static void ps3_indirect_call_slow(ppu_context* ctx);
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
     static std::atomic<int> fast{-1};
@@ -3229,6 +3267,10 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
             return;
         }
     }
+    ps3_indirect_call_slow(ctx);
+}
+static __attribute__((noinline)) void ps3_indirect_call_slow(ppu_context* ctx)
+{
     static std::atomic<int> on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static std::atomic<int> hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
@@ -4724,9 +4766,15 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * function entered before the first out-of-line access (which used to
      * decide it) would keep the slow path for as long as it runs. */
     (void)vm_diag();
+    /* ...publish what a PPU_MM_GATE lift's functions copy at entry (ppu_mm_gate.h), now that the
+     * gate and the guest memory's size and base are final... */
+    ppu_mm_gate_refresh();
     /* ...and with it the store page map and the TOC folding's check (PPU_ST_PMAP /
      * PPU_TOC_FOLD lifts; ppu-mem), still before any guest code. */
     ppu_mem_fast_init();
+    /* ...and the native bodies of the main thread's job-status scan, into the hook slots a lift with
+     * switch/hooks-switch.txt left (ppu_scan_native.h; PS3_MAIN_SCAN_NATIVE=1 turns them on, default off). */
+    ppu_scan_native_init();
     /* Line-buffer stdout: HLE logs mix printf (stdout) with probe fprintf
      * (stderr); with a redirected block-buffered stdout, printf lines sat in
      * the buffer for minutes and were LOST when the run was killed -- which

@@ -608,6 +608,9 @@ static __attribute__((noinline, cold)) void spu_drain_inline_init(int fast)
     const int on = !(e && e[0] == '0') && fast && g_spu_direct >= 0 && SPU_DEPTH_RING == 24;
     __atomic_store_n(&g_spu_drain_inline, on, __ATOMIC_RELEASE);
 }
+static int s_drain_lite;
+static int spu_drain_lite_init(void);
+static void spu_drain_call_lite(spu_context* ctx, uint32_t return_pc);
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
     int fast = __atomic_load_n(&s_drain_fast, __ATOMIC_RELAXED);
@@ -623,20 +626,99 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             return;
         }
     }
+    if (__builtin_expect(__atomic_load_n(&s_drain_lite, __ATOMIC_RELAXED) != 0, 1)) {
+        int lite = __atomic_load_n(&s_drain_lite, __ATOMIC_RELAXED);
+        if (__builtin_expect(lite < 0, 0)) lite = spu_drain_lite_init();
+        if (lite) {
+            if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
+            spu_depth_guard(ctx);
+            spu_drain_call_lite(ctx, return_pc);
+            return;
+        }
+    }
     spu_drain_call_full(ctx, return_pc);
+}
+
+/* PS3_SPU_DRAIN_LITE (default 1; 0 = every call that is not the plain return takes spu_drain_call_full, as before):
+ * the full drain below builds its interrupt frame -- a jmp_buf, 0x158 bytes -- and saves ten registers on every
+ * entry, and nearly every entry is an indirect call or a tail jump through spu_indirect_branch that never meets an
+ * interrupt (console run 91: spu_drain_call_full 1.05% of all worker samples, spu_indirect_branch called from it
+ * for 70% of that function's samples). The lite drain is the same loop with the same steps in the same order --
+ * the arrival test, the pending transfer taken and cleared, drain_ret_pc, the lockstep tick, the launch check, the
+ * interrupt test -- minus the frame. It cannot take an interrupt, so at the one point where the full loop would
+ * (the test above passes) it hands the iteration over to spu_drain_loop_full at exactly that point with the
+ * function it was about to call; and when the pending transfer ran out short of the return pc (the lifted-entry
+ * lookup, the interpreter restart) it hands over at the top of the loop, whose first test is then the one it was
+ * about to make. Nothing the lite drain does before a handoff is done again. */
+static int s_drain_lite = -1;
+static __attribute__((noinline, cold)) int spu_drain_lite_init(void)
+{
+    const char* e = getenv("PS3_SPU_DRAIN_LITE");
+#ifdef __SWITCH__
+    const int on = !(e && e[0] == '0');           /* the Switch build: on unless =0 */
+#else
+    const int on = e && e[0] == '1';              /* the PC builds: off (the full drain, as upstream) unless =1 */
+#endif
+    __atomic_store_n(&s_drain_lite, on, __ATOMIC_RELAXED);
+    return on;
+}
+static void spu_drain_loop_full(spu_context* ctx, uint32_t return_pc, void (*pending)(spu_context*));
+static __attribute__((noinline)) void spu_drain_call_lite(spu_context* ctx, uint32_t return_pc)
+{
+    while (g_spu_trampoline_fn) {
+        if (g_spu_trampoline_fn == spu_indirect_branch &&
+            (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+            g_spu_trampoline_fn = 0;
+            ctx->drain_ret_pc = 0;                     /* SPU_DRAIN_POP_IRQ with no frame armed here */
+            return;
+        }
+        void (*fn)(spu_context*) = g_spu_trampoline_fn;
+        g_spu_trampoline_fn = 0;
+        ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
+        if (g_yz_lockstep_on) yz_lockstep_tick(ctx);   /* 0 = off: skip the call per step */
+        if (__builtin_expect(__atomic_load_n(&s_tlc_plain, __ATOMIC_RELAXED) > 0, 1) && !g_pm_flow_ctx) {
+            if (g_spu_stack_reset_hint[(ctx->pc >> 2) & 1023u])
+                spu_check_stack_reset(ctx, fn);
+            if (ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
+                !ctx->policy_mode && ctx->image_id > 0)
+                spu_task_launch_check_job_end(ctx);
+        } else {
+            if (__atomic_load_n(&s_tlc_plain, __ATOMIC_RELAXED) < 0) spu_tlc_plain_init();
+            spu_task_launch_check(ctx, (void*)fn);
+        }
+        if (ctx->int_enable && !ctx->irq_saved && (spu_ev_get(ctx) & ctx->event_mask)) {
+            spu_drain_loop_full(ctx, return_pc, fn);   /* the interrupt test passed: the full loop takes it from here */
+            return;
+        }
+        fn(ctx);
+    }
+    if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+        ctx->drain_ret_pc = 0;                         /* SPU_DRAIN_POP_IRQ with no frame armed here */
+        return;
+    }
+    spu_drain_loop_full(ctx, return_pc, 0);            /* the lifted-entry lookup and the restart: the full loop's */
 }
 
 static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
 {
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
     spu_depth_guard(ctx);
+    spu_drain_loop_full(ctx, return_pc, 0);
+}
+
+/* pending: the function the iteration in progress was about to call -- its pending transfer already taken, the
+ * launch check already made, the interrupt test just passed (spu_drain_call_lite); 0 = start at the top. */
+static __attribute__((noinline)) void spu_drain_loop_full(spu_context* ctx, uint32_t return_pc, void (*pending)(spu_context*))
+{
     /* The frame an interrupt taken in THIS loop returns to. It stays armed
      * after the handler's first host function returns -- the handler keeps
      * running as trampolines of this loop -- until its iret fires or the
      * loop exits, whichever first. */
     spu_irq_frame f;
     f.prev = 0; f.depth = 0; f.image_id = 0;
+    void (*fn)(spu_context*) = pending;
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
+    if (pending) goto irq_test;
     for (;;) {
         while (g_spu_trampoline_fn) {
             if (g_spu_trampoline_fn == spu_indirect_branch &&
@@ -645,7 +727,7 @@ static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
-            void (*fn)(spu_context*) = g_spu_trampoline_fn;
+            fn = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
             if (g_yz_lockstep_on) yz_lockstep_tick(ctx);   /* 0 = off: skip the call per step */
@@ -661,6 +743,7 @@ static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
                 if (__atomic_load_n(&s_tlc_plain, __ATOMIC_RELAXED) < 0) spu_tlc_plain_init();
                 spu_task_launch_check(ctx, (void*)fn);
             }
+        irq_test:
             if (ctx->int_enable && !ctx->irq_saved && (spu_ev_get(ctx) & ctx->event_mask)) {
                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */

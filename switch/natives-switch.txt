@@ -61,3 +61,21 @@ jobmod_ab654d30fd90_efe70 0x16320 0x17280 0x1C510 0x17780 0x18B80 0x5814:0x5928
 # offered to it again when it declines). 0.36% of the busy samples lifted (hz-0.52, gameplay idle at a dock), nearly all
 # of it in the partition. PS3_NATIVE_J201=0 in env.txt turns it off, =2 is a check run against the lifted code.
 jobmod_14e77a6441c8_e6ce0 0x6D28
+#
+# image 217 (jobmod_a8878f357356_e58a0, the job that runs only when enemies are on screen): its random number generator, 0x9A78
+# (switch/natives/job217_native.c, written for this port): a shuffled-table LCG, 54 call sites, 8.6% of the module's busy samples
+# in the village fight (run 94). The first call of a job (the table fill) takes 40 dependent multiply-adds and 32 read-modify-write
+# quads lifted; the native does the same in closed form. PS3_NATIVE_J217=0 in env.txt turns it off, =2 is a check run.
+jobmod_a8878f357356_e58a0 0x9A78
+#
+# The audio SPURS group's relocatable modules are hooked by text, not by this file (the lifter's hook is at a function start of
+# the unmerged lift; the reverb loop sits inside a merged body): switch/scripts/lift_post.py -> switch/natives/audio/
+# patch_lifted.py puts the entries in, switch/natives/audio/*.c are the natives. relocmod_0090ce80 (image 322): the 4-sample
+# loop of the reverb at 0x2AF8 (aud_fdn_native.c); relocmod_00907980 (image 319): the biquad filter bank, function 0x30
+# (aud_biquad_native.c); relocmod_008f4300 (image 312): the four-state filter, function 0x30 (aud_flt4_native.c);
+# relocmod_00905b00 (image 318): the per-channel gain curve, the float block at label loc_00001328 of function 0x30
+# (aud_gain_native.c, generated scalar C from gen/aud_gain_block.inc); relocmod_0090ce80 (image 322) again: the all-pass loops at
+# 0x3428 / 0x3278 of 0x16D8 (aud_allpass_native.c); relocmod_008f7300 (image 314): the table-gain loop at label loc_00002568 of
+# function 0x2320 (aud_tabmul_native.c). PS3_NATIVE_AUD=0 in env.txt turns all six off,
+# =2 is a check run against the lifted code, PS3_NATIVE_AUD_<FDN|BQ|FLT4|GAIN|ALLPASS|TABMUL> sets one native's mode. Each prints a start-up
+# line, a first-native-run line and a stats line every 10 s on stderr ([aud-fdn] [aud-bq] [aud-flt4] [aud-gain] [aud-allpass] [aud-tabmul]).

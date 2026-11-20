@@ -63,7 +63,7 @@ int main(void) {
             ++runs;
         }
     }
-    for (u32 size = 3; size <= 4; ++size)
+    for (u32 size = 2; size <= 4; ++size)
     for (u32 pad = 0; pad <= 1; ++pad)
     for (u32 chunk = 0; chunk < 32; ++chunk) {
         const u32 stride = size * 2 + pad;
@@ -73,10 +73,10 @@ int main(void) {
             data[1 + i * stride + k * 2] = (u8)(value >> 8);
             data[1 + i * stride + k * 2 + 1] = (u8)value;
         }
-        check_run(RSX_VTX_TYPE_SNORM16, data + 1, 2048, stride, 7, size);
-        if (size == 4) check_run(RSX_VTX_TYPE_HALF, data + 1, 2048, stride, 7, size);
+        if (size >= 3) check_run(RSX_VTX_TYPE_SNORM16, data + 1, 2048, stride, 7, size);
+        check_run(RSX_VTX_TYPE_HALF, data + 1, 2048, stride, 7, size);
     }
-    puts("PASS: all 65536 SNORM16 encodings per lane sizes 3/4 and HALF4 encodings per lane, tight and odd stride");
+    puts("PASS: all 65536 SNORM16 encodings per lane sizes 3/4 and HALF2/3/4 encodings per lane, tight and odd stride");
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     u8* pages = mmap(NULL, page * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(pages != MAP_FAILED);
@@ -102,22 +102,23 @@ int main(void) {
         check_run(RSX_VTX_TYPE_SNORM16, end + (count - 1) * stride, count, 0, 7, size);
     }
     const u16 half_bits[] = {0, 0x8000, 1, 0x83ff, 0x0400, 0x7bff, 0x7c00, 0xfc00, 0x7e55, 0x7c01};
+    for (u32 size = 2; size <= 4; ++size)
     for (u32 count = 1; count <= 17; ++count)
     for (u32 pad = 0; pad <= 7; ++pad) {
-        const u32 stride = 8 + pad;
-        u8* end = pages + 2 * page - ((count - 1) * stride + 8);
+        const u32 stride = size * 2 + pad;
+        u8* end = pages + 2 * page - ((count - 1) * stride + size * 2);
         for (u32 i = 0; i < count; ++i)
-        for (u32 k = 0; k < 4; ++k) {
+        for (u32 k = 0; k < size; ++k) {
             const u16 h = half_bits[(i + k) % 10];
             end[i * stride + k * 2] = h >> 8;
             end[i * stride + k * 2 + 1] = h;
         }
         assert(!mprotect(pages + page, page, PROT_READ));
-        check_run(RSX_VTX_TYPE_HALF, end, count, stride, 7, 4);
-        check_run(RSX_VTX_TYPE_HALF, end + (count - 1) * stride, count, 0, 7, 4);
+        check_run(RSX_VTX_TYPE_HALF, end, count, stride, 7, size);
+        check_run(RSX_VTX_TYPE_HALF, end + (count - 1) * stride, count, 0, 7, size);
         assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
     }
-    puts("PASS: HALF4 protected/read-only ends, tight/odd/zero strides, sign/subnormal/infinity/NaN bits");
+    puts("PASS: HALF2/3/4 protected/read-only ends, tight/odd/zero strides, sign/subnormal/infinity/NaN bits");
     const u32 float_bits[] = {0u, 0x80000000u, 0x7f800000u, 0xff800000u,
                               0x7fc01234u, 0x7f801234u, 1u, 0x807fffffu};
     for (u32 size = 1; size <= 4; ++size)

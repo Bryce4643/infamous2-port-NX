@@ -26,6 +26,7 @@
 #include "spu_context.h"
 #include "spu_dma.h"
 #include "spu_jobrec.h"
+#include "spurs_native.h"        /* PS3_SPURS_NATIVE_JOBS probe: libs/spurs/spurs_native.c */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FT_SPU_JOB: one span per job call (stats mode) */
 #include "../platform/win32_compat.h"
 #include <stdarg.h>
@@ -49,6 +50,7 @@
 #endif
 
 volatile int g_spu_jobrec_mode = 0;
+volatile int g_spu_spursnat = 0;   /* PS3_SPURS_NATIVE_JOBS probe (spurs_native.c); see spu_jobrec.h */
 
 extern void spu_indirect_branch(spu_context* ctx);
 extern void spu_drain_call(spu_context* ctx, uint32_t return_pc);
@@ -69,6 +71,8 @@ static int s_interp = 0;
 /* ------------------------------------------------------------------------- */
 #define JR_MAGIC   "PS3JREC1"
 #define JR_VERSION 1u
+#define JR_CODE_SLOTS 16   /* recorded resident code slots: the format's own size, independent of SPU_RESIDENT_CODE_SLOTS */
+_Static_assert(SPU_RESIDENT_CODE_SLOTS >= JR_CODE_SLOTS, "live slots must cover the recorded ones");
 #define JR_MAX_OVL 512
 
 enum { JR_SKIP_RDCH = 1, JR_SKIP_RCHCNT = 2, JR_SKIP_WRCH = 4, JR_SKIP_ATOM = 8, JR_SKIP_STOP = 16 };
@@ -96,7 +100,9 @@ typedef struct jr_state {
     uint32_t code_base, host_depth, sn_defer, drain_ret_pc, irq_frame_set, ls_is_store;
     uint64_t steps, resv_word;
     uint8_t  resv_line[128];
-    struct { uint32_t lsa, size, source_ea; int32_t image_id; uint32_t reloc; } resident_code[SPU_RESIDENT_CODE_SLOTS];
+    /* JR_CODE_SLOTS stays 16 so existing recordings keep their layout; live contexts have
+     * SPU_RESIDENT_CODE_SLOTS (32 since hz-0.131) and save their used slots compacted into these. */
+    struct { uint32_t lsa, size, source_ea; int32_t image_id; uint32_t reloc; } resident_code[JR_CODE_SLOTS];
     uint32_t list_stall_mask, list_stall_stat;
     uint32_t list_stall_elem_lsa[32], list_stall_remaining[32], list_stall_dest_lsa[32], list_stall_cmd[32];
     uint64_t list_stall_ea_base[32];
@@ -137,6 +143,13 @@ static volatile long long s_last_rec_ms[JR_MAX_OVL];
 static volatile long      s_aborted, s_overflow, s_skipped_nested;
 static volatile long long s_last_stat_ms;
 static volatile long long s_rec_ns;          /* host time spent recording (capture + file) */
+
+/* PS3_POLICYREC (spu_policyrec.inc, included at the end of this file): the policy module's own windows */
+static char     s_pm_dir[1024];
+static long     s_pm_max = 8, s_pm_every = 1;
+static uint64_t s_pm_after_ms = 0, s_pm_maxms = 50;
+static uint32_t s_pm_maxev = 200000;
+static void jr_pm_init(int* mode);
 
 static uint64_t jr_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (uint64_t)q.QuadPart; }
 static uint64_t jr_ns(uint64_t d) { return (uint64_t)((double)d * 1e9 / (double)s_qpf); }
@@ -189,6 +202,9 @@ __attribute__((constructor)) static void jr_init(void)
     else memset(s_want, 1, sizeof s_want);
     e = getenv("PS3_JOBREC_SKIPMOD");
     jr_parse_ids(e ? e : "219,226", s_want, 0);
+    /* PS3_SPURS_NATIVE_JOBS: the job-window probe of libs/spurs/spurs_native.c (does not enable the per-operation hooks) */
+    g_spu_spursnat = spurs_native_mode() ? 1 : 0;
+    if (!(mode & SPU_JOBREC_REPLAY)) jr_pm_init(&mode);   /* PS3_POLICYREC: the policy module's windows between jobs */
     if (mode & SPU_JOBREC_RECORD)
         fprintf(stderr, "[jobrec] RECORD to %s: max %ld per module, every %ld, after %.1f s, gap %llu ms, ret 0x%X\n",
                 s_dir, s_max, s_every, s_after_ms / 1000.0, (unsigned long long)s_gap_ms, s_ret_pc);
@@ -210,6 +226,8 @@ typedef struct jr_file {
     const jr_ev*  ev;
     const uint8_t* data;
     const uint8_t* end_lines;   /* n_end_lines x {u32 lsa; u8[16]} */
+    const uint8_t* ranges;      /* policy-module window (hdr.reserved[0] == 1): n_ranges x {u32 ea, size, flags, nops} */
+    uint32_t      n_ranges;
     uint32_t*     sidx[2];      /* per stream: indices into ev */
     uint32_t      ns[2];
     char          name[260];
@@ -239,6 +257,12 @@ typedef struct jr_tls {
     uint32_t nat_atom;        /* global event index where the native's atomics are looked up from */
     uint64_t prime_ticks;     /* host time spent priming / checking for natives: not the native's own time */
     char     why[1024];
+    /* policy-module window (spu_policyrec.inc): pm = recording one; pm_replay = replaying one */
+    int      pm, pm_replay, pm_done, pm_pass;
+    int32_t  pm_ovl, pm_si;
+    uint64_t pm_q0, pm_t0_ms;
+    uint8_t* pm_rec_ls;
+    char     pm_why[1100];
 } jr_tls;
 
 static SPU_THREAD_LOCAL jr_tls* t_jr;
@@ -257,6 +281,13 @@ static inline jr_tls* jr_on(spu_context* ctx)
     jr_tls* t = t_jr;
     return (t && t->active && t->ctx == ctx && (t->recording || t->replaying)) ? t : NULL;
 }
+
+/* the policy module's windows (spu_policyrec.inc, at the end of this file) */
+static void jr_pm_begin(jr_tls* t, spu_context* ctx, int ovl, int32_t img_call, uint64_t now_ms);
+static void jr_pm_close(jr_tls* t, spu_context* ctx);
+static void jr_pm_unwound(jr_tls* t);
+static void jr_pm_replay_job(spu_context* ctx);
+static void jr_pm_replay_entry(spu_context* ctx);
 
 /* The operations themselves, with this thread's hooks bypassed: the hooked
  * functions are the only copies, so the hooks cost one load + branch when off. */
@@ -306,12 +337,24 @@ static void jr_capture(spu_context* c, jr_state* s)
     s->ls_is_store = c->ls == c->ls_store;
     s->steps = c->steps; s->resv_word = SPU_RESV_LOAD(c);
     memcpy(s->resv_line, c->resv_line, 128);
+    /* Slots 0..15 keep their positions (identical to the old format); a used live slot above 15
+     * moves into the first free one below 16. s was zeroed by memset above. */
     for (int i = 0; i < SPU_RESIDENT_CODE_SLOTS; i++) {
-        s->resident_code[i].lsa = c->resident_code[i].lsa;
-        s->resident_code[i].size = c->resident_code[i].size;
-        s->resident_code[i].source_ea = c->resident_code[i].source_ea;
-        s->resident_code[i].image_id = c->resident_code[i].image_id;
-        s->resident_code[i].reloc = c->resident_code[i].reloc;
+        int d = i;
+        if (i >= JR_CODE_SLOTS) {
+            if (!c->resident_code[i].image_id) continue;
+            for (d = 0; d < JR_CODE_SLOTS && s->resident_code[d].image_id; d++) {}
+            if (d >= JR_CODE_SLOTS) {
+                static int warned;
+                if (!warned++) fprintf(stderr, "[jobrec] more than %d resident code slots in use: extra slots not recorded\n", JR_CODE_SLOTS);
+                break;
+            }
+        }
+        s->resident_code[d].lsa = c->resident_code[i].lsa;
+        s->resident_code[d].size = c->resident_code[i].size;
+        s->resident_code[d].source_ea = c->resident_code[i].source_ea;
+        s->resident_code[d].image_id = c->resident_code[i].image_id;
+        s->resident_code[d].reloc = c->resident_code[i].reloc;
     }
     s->list_stall_mask = c->list_stall_mask; s->list_stall_stat = c->list_stall_stat;
     memcpy(s->list_stall_elem_lsa, c->list_stall_elem_lsa, sizeof s->list_stall_elem_lsa);
@@ -344,7 +387,11 @@ static void jr_restore(spu_context* c, const jr_state* s)
     c->drain_ret_pc = s->drain_ret_pc; c->irq_frame = NULL;
     c->steps = s->steps; c->resv_word = s->resv_word;
     memcpy(c->resv_line, s->resv_line, 128);
-    for (int i = 0; i < SPU_RESIDENT_CODE_SLOTS; i++) {
+    for (int i = JR_CODE_SLOTS; i < SPU_RESIDENT_CODE_SLOTS; i++) {
+        c->resident_code[i].lsa = c->resident_code[i].size = c->resident_code[i].source_ea = 0;
+        c->resident_code[i].image_id = 0; c->resident_code[i].reloc = 0;
+    }
+    for (int i = 0; i < JR_CODE_SLOTS; i++) {
         c->resident_code[i].lsa = s->resident_code[i].lsa;
         c->resident_code[i].size = s->resident_code[i].size;
         c->resident_code[i].source_ea = s->resident_code[i].source_ea;
@@ -371,6 +418,7 @@ static void jr_restore(spu_context* c, const jr_state* s)
 static jr_ev* jr_push(jr_tls* t, int type, uint32_t ch, const void* p, uint32_t len)
 {
     if (t->overflow) return NULL;
+    if (t->pm && t->n_ev >= s_pm_maxev) { t->overflow = 1; return NULL; }   /* a policy-module window that does not end */
     if (t->n_ev == t->cap_ev) {
         uint32_t nc = t->cap_ev ? t->cap_ev * 2 : 4096;
         jr_ev* ne = (jr_ev*)realloc(t->ev, (size_t)nc * sizeof(jr_ev));
@@ -483,7 +531,9 @@ static void jr_call_job(spu_context* ctx, uint32_t ret)
 int spu_jobrec_job_call(spu_context* ctx)
 {
     const int mode = g_spu_jobrec_mode;
-    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS))) return 0;
+    const int nat = g_spu_spursnat;
+    if (__builtin_expect(mode & SPU_JOBREC_REPLAY, 0)) { jr_pm_replay_job(ctx); return 0; }   /* the end of a replayed policy-module window */
+    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS | SPU_JOBREC_POLICY)) && !nat) return 0;
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
     if ((ctx->gpr[0]._u32[0] & SPU_LS_MASK) != s_ret_pc || ctx->resident_ovl < 200 ||
         ctx->resident_ovl >= JR_MAX_OVL || pc < 0x4000u)
@@ -491,6 +541,7 @@ int spu_jobrec_job_call(spu_context* ctx)
     /* an iret dispatch (irq_saved until its restore) is never a job call */
     if (ctx->irq_saved || ctx->ls != ctx->ls_store || ctx->tramp_fn) return 0;
     jr_tls* t = jr_tls_get();
+    if (t->pm) jr_pm_close(t, ctx);   /* the policy-module window that ran since the last job ends at this job call */
     if (t->active) {
         if (t->ctx != ctx) { __atomic_add_fetch(&s_skipped_nested, 1, __ATOMIC_RELAXED); return 0; }
         /* An indirect branch inside the open job (a job may branch through a
@@ -503,6 +554,7 @@ int spu_jobrec_job_call(spu_context* ctx)
         t->active = 0;
     }
     const int ovl = ctx->resident_ovl;
+    const int32_t img_call = ctx->image_id;   /* the caller's `_si`: what spu_img_restore puts back after the job */
     const uint64_t now_ms = jr_ms_now();
     int rec = 0;
     if ((mode & SPU_JOBREC_RECORD) && s_want[ovl] && now_ms >= s_after_ms &&
@@ -518,9 +570,11 @@ int spu_jobrec_job_call(spu_context* ctx)
     uint64_t r0 = 0, r1 = 0;
     if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
     const uint64_t q0 = jr_qpc();
+    if (nat) spurs_native_note_job_begin(ctx, ovl, ctx->ls, jr_ns(q0));
     jr_call_job(ctx, s_ret_pc);
     const uint64_t q1 = jr_qpc();
     const uint64_t ns = jr_ns(q1 - q0);
+    if (nat) spurs_native_note_job_end(ctx, ovl, jr_ns(q1));
     if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
         ps3_ft_span(PS3_FT_SPU_JOB, ctx->spu_id, (uint32_t)ovl, pc, jr_ns(q0), jr_ns(q1));
     if (rec && t->active) {
@@ -529,11 +583,13 @@ int spu_jobrec_job_call(spu_context* ctx)
         __atomic_add_fetch(&s_rec_ns, (long long)jr_ns(jr_qpc() - w0 + (r1 - r0)), __ATOMIC_RELAXED);
     }
     t->active = 0; t->recording = 0;
+    if (mode & SPU_JOBREC_POLICY) jr_pm_begin(t, ctx, ovl, img_call, now_ms);   /* the policy module runs on, until the next job call */
     __atomic_add_fetch(&s_calls[ovl], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_ns[ovl], (long long)ns, __ATOMIC_RELAXED);
     if ((long long)ns > s_max_ns[ovl]) s_max_ns[ovl] = (long long)ns;
     const long long last = s_last_stat_ms;
-    if (now_ms - (uint64_t)last >= (uint64_t)s_stat_sec * 1000u &&
+    if ((mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS)) &&   /* not for the PS3_SPURS_NATIVE_JOBS probe alone */
+        now_ms - (uint64_t)last >= (uint64_t)s_stat_sec * 1000u &&
         __atomic_compare_exchange_n(&s_last_stat_ms, (long long*)&last, (long long)now_ms, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         jr_stat_print(now_ms);
@@ -543,6 +599,7 @@ int spu_jobrec_job_call(spu_context* ctx)
 void spu_jobrec_unwound(spu_context* ctx)
 {
     jr_tls* t = t_jr;
+    if (t && t->pm && t->ctx == ctx) jr_pm_unwound(t);   /* a policy-module window cut short */
     if (t && t->active && t->ctx == ctx) {
         t->skip = 0;   /* an unwind out of a bypassed call (a stop that exits) */
         if (t->recording) __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
@@ -865,6 +922,7 @@ static int jr_file_load(const char* path, jr_file* f, char* err, size_t errn)
     f->st1 = (const jr_state*)(f->buf + o); o += sizeof(jr_state);
     f->gpr1 = (const u128*)(f->buf + o);    o += 128 * sizeof(u128);
     f->end_lines = f->buf + o;              o += (size_t)h->n_end_lines * 20;
+    if (h->reserved[0] == 1u) { f->ranges = f->buf + o; f->n_ranges = h->reserved[5]; o += (size_t)h->reserved[5] * 16; }   /* policy-module window */
     if (o + 4 != f->size || memcmp(f->buf + o, "JEND", 4)) { snprintf(err, errn, "truncated"); return 0; }
     for (int s = 0; s < 2; s++) f->sidx[s] = (uint32_t*)malloc(((size_t)h->n_ev + 1) * 4);
     for (uint32_t i = 0; i < h->n_ev; i++) {
@@ -966,7 +1024,48 @@ static void jr_commit(uint32_t ea, uint32_t size)
 }
 
 
+/* PS3_NATIVE_EA_LEAF (default 1; 0 = every call goes through mfc_ea_range_committed's inlined body, as before):
+ * the natives ask this before each guest read (the job's own GET and PUT addresses: 0.3% of the busy samples of
+ * the console run 91 workers), and in the game the answer is two bit tests in the committed-page bitmap that
+ * mfc_ea_range_committed keeps. The function used to carry that routine's whole body, the VirtualQuery path
+ * included, so each call built a 128-byte frame with six saved registers before it looked at a bit. The two
+ * tests are now made first, in a function that needs no frame, and a miss (a page not yet known to be
+ * committed, no guest memory) takes the original body, out of line. Same answer on every input: the tests are
+ * mfc_ea_range_committed's own for a nonzero size inside 4 GB and a mapped guest space. */
+static __attribute__((noinline)) int spu_native_ea_ok_full(uint32_t ea, uint32_t size);
+static int s_native_ea_leaf = -1;
+static __attribute__((noinline, cold)) int spu_native_ea_leaf_init(void)
+{
+    const char* e = getenv("PS3_NATIVE_EA_LEAF");
+#ifdef __SWITCH__
+    const int on = !(e && e[0] == '0');           /* the Switch build: on unless =0 */
+#else
+    const int on = e && e[0] == '1';              /* the PC builds: off unless =1 */
+#endif
+    __atomic_store_n(&s_native_ea_leaf, on, __ATOMIC_RELAXED);
+    return on;
+}
+
 int spu_native_ea_ok(uint32_t ea, uint32_t size)
+{
+    if (ea < 0x10000u || (uint64_t)ea + size > 0xFFFFFFFFull) return 0;
+    if (__builtin_expect(g_spu_jobrec_mode == 0, 1) && size) {
+        /* the replay's own branch below needs a recorder: with the recorder off there is none (t_jr is only set
+         * by the recorder's hooks), and in the game's other modes the full body decides */
+        int on = __atomic_load_n(&s_native_ea_leaf, __ATOMIC_RELAXED);
+        if (__builtin_expect(on < 0, 0)) on = spu_native_ea_leaf_init();
+        if (on && vm_base) {
+            extern uint8_t g_vm_page_bitmap[65536 / 8];
+            const uint32_t p0 = ea >> 16, p1 = (ea + size - 1) >> 16;
+            if (((__atomic_load_n(&g_vm_page_bitmap[p0 >> 3], __ATOMIC_ACQUIRE) >> (p0 & 7)) & 1) &&
+                (p0 == p1 || ((__atomic_load_n(&g_vm_page_bitmap[p1 >> 3], __ATOMIC_ACQUIRE) >> (p1 & 7)) & 1)))
+                return 1;
+        }
+    }
+    return spu_native_ea_ok_full(ea, size);
+}
+
+static int spu_native_ea_ok_full(uint32_t ea, uint32_t size)
 {
     if (ea < 0x10000u || (uint64_t)ea + size > 0xFFFFFFFFull) return 0;
     jr_tls* t = t_jr;
@@ -1100,10 +1199,16 @@ static void jr_guest_release(jr_tls* t)
     ReleaseSRWLockExclusive(&s_guest_lock);
 }
 
+/* PS3_JOBREPLAY_RESIDENT=soft: a difference in the end state's resident_code table alone does not fail the replay (it is
+ * reported as a PASS whose reason says so); every other field, the registers and the local store are still compared.
+ * Without it resident_code is the first array compared and its difference hides all the later ones. */
+static int s_resident_soft = 0;
+
 /* 1 = equal; else describes the first difference into why */
 static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec_ls, char* why, size_t wn)
 {
     jr_state now; jr_capture(ctx, &now);
+    int rc_diff = 0;
     for (size_t i = 0; i < sizeof s_end_fields / sizeof s_end_fields[0]; i++) {
         const jr_field* d = &s_end_fields[i];
         if (d->dispatch && s_interp) continue;
@@ -1118,6 +1223,7 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
                 return 0;
             }
         } else if (memcmp(a, b, sz)) {
+            if (s_resident_soft && d->off == offsetof(jr_state, resident_code)) { rc_diff = 1; continue; }
             size_t k = 0; while (a[k] == b[k]) k++;
             snprintf(why, wn, "end context %s differs at byte %zu (%02X, recording %02X)", d->name, k, a[k], b[k]);
             return 0;
@@ -1155,6 +1261,7 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
         }
         return 0;
     }
+    if (rc_diff) snprintf(why, wn, "resident_code differs (ignored: PS3_JOBREPLAY_RESIDENT=soft)");
     return 1;
 }
 
@@ -1165,11 +1272,15 @@ static void jr_replay_entry(spu_context* ctx)
     ctx->host_depth = t->f->st0->host_depth;
     ctx->steps = t->f->st0->steps;
     ctx->drain_ret_pc = t->f->st0->drain_ret_pc;
+    if (t->pm_replay) { jr_pm_replay_entry(ctx); return; }   /* a policy-module window: runs until its next job call */
     if (s_interp) {
         spu_interp_run_until(ctx, ctx->pc, t->f->h->ret_pc);
         if ((ctx->pc & SPU_LS_MASK) != t->f->h->ret_pc || ctx->status != SPU_STATUS_RUNNING) return;
     } else {
+        /* the PS3_SPURS_NATIVE_JOBS probe sees a replayed job window as it sees a live one */
+        if (g_spu_spursnat) spurs_native_note_job_begin(ctx, t->f->h->ovl, ctx->ls, jr_ns(jr_qpc()));
         jr_call_job(ctx, t->f->h->ret_pc);
+        if (g_spu_spursnat) spurs_native_note_job_end(ctx, t->f->h->ovl, jr_ns(jr_qpc()));
     }
     t->done = 1;
 }
@@ -1192,6 +1303,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     memcpy(ctx->ls, f->ls0, SPU_LS_SIZE);
     t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0;
     t->f = f; t->cur[0] = t->cur[1] = 0; t->failed = 0; t->done = 0; t->why[0] = 0;
+    t->pm = 0; t->pm_replay = f->h->reserved[0] == 1u; t->pm_done = 0; t->pm_pass = 0; t->pm_why[0] = 0;
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = ctx; slot->t0_ms = jr_ms_now(); ReleaseSRWLockExclusive(&slot->lock);
     const uint64_t q0 = jr_qpc();
     g_spu_native_ran = 0; t_dead_n = 0; t_primed_n = 0; t->guest_locked = 0; t->native_ran = 0; t->prime_ticks = 0; t->nat_atom = 0;
@@ -1203,6 +1315,12 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     r->rec_us = f->h->dur_ns / 1e3;
     if (t->failed) {
         r->pass = 0; snprintf(r->why, sizeof r->why, "%s", t->why);
+    } else if (t->pm_replay) {   /* a policy-module window: compared at its next job call (jr_pm_replay_job) */
+        if (!t->pm_done) {
+            r->pass = 0;
+            snprintf(r->why, sizeof r->why, "the window never reached its next job call (halted=%d stop_request=%u status=0x%X pc=0x%05X; "
+                     "recorded end pc 0x%05X)", halted, ctx->stop_request, ctx->status, ctx->pc & SPU_LS_MASK, f->h->ret_pc);
+        } else { r->pass = t->pm_pass; snprintf(r->why, sizeof r->why, "%s", t->pm_why); }
     } else if (halted || !t->done) {
         r->pass = 0;
         snprintf(r->why, sizeof r->why, "the job did not return (halted=%d stop_request=%u status=0x%X pc=0x%05X)",
@@ -1225,6 +1343,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     h = jr_fnv(h, ctx->gpr, sizeof ctx->gpr); h = jr_fnv(h, ctx->ls, SPU_LS_SIZE);
     h = jr_fnv(h, &r->pass, sizeof r->pass); h = jr_fnv(h, r->why, strlen(r->why));
     r->hash = h;
+    t->pm_replay = 0;
     jr_guest_release(t);
     t_dead_n = 0;
     spu_mfc_release(ctx);
@@ -1299,6 +1418,7 @@ int spu_jobreplay_main(void)
     long per_mod = (e = getenv("PS3_JOBREPLAY_MAX")) ? strtol(e, 0, 0) : 0;
     s_break_get = (e = getenv("PS3_JOBREPLAY_BREAK")) && !strcmp(e, "get");
     s_interp = (e = getenv("PS3_JOBREPLAY_INTERP")) && *e == '1';
+    s_resident_soft = (e = getenv("PS3_JOBREPLAY_RESIDENT")) && !strcmp(e, "soft");
     uint8_t want[JR_MAX_OVL];
     if ((e = getenv("PS3_JOBREPLAY_MOD")) && *e) { memset(want, 0, sizeof want); jr_parse_ids(e, want, 1); }
     else memset(want, 1, sizeof want);
@@ -1450,3 +1570,6 @@ int spu_jobreplay_main(void)
     fflush(stdout);
     return (nf || nbad || ndet || n == 0) ? 1 : 0;
 }
+
+/* PS3_POLICYREC: the policy module's windows between two job calls; recorded, written and replayed here. */
+#include "spu_policyrec.inc"

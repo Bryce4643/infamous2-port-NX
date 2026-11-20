@@ -16,12 +16,14 @@
 #define SPU_DMA_H
 
 #if defined(__x86_64__) || defined(_M_X64)
+#include "spu_vis.h"
 #include <emmintrin.h>   /* spu_get_copy */
 #endif
 #include "spu_context.h"
 #include "spu_jobrec.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "../memory/guest_mem_atomic.h"
+#include "../syscalls/ps3_jobwait.h"   /* PS3_JOBWAIT_HOOK: PS3_MAIN_JOBWAIT wake on a PUT */
 static inline void spu_get_copy(void* dst, const uint8_t* g, size_t n);   /* (spurt3) below: PS3_SPU_GET_WIDE */
 #include <stdint.h>
 #include <string.h>
@@ -34,7 +36,9 @@ static inline void spu_get_copy(void* dst, const uint8_t* g, size_t n);   /* (sp
 extern "C" {
 #endif
 
-extern uint8_t* vm_base;
+extern SPU_HIDDEN uint8_t* vm_base;
+extern SPU_HIDDEN uint8_t g_vm_page_bitmap[65536 / 8];   /* committed-page cache (mfc_ea_range_committed) */
+extern SPU_HIDDEN uint32_t g_barrier_sync_watch;
 
 /* (critic2) A PUT into memory the RSX reads (cellGcmSys installs the test:
  * IO-mapped memory, PS3RECOMP_SPU_PUT_DESC=0 = never) is written top-down
@@ -62,7 +66,7 @@ extern int (*g_spu_put_rsx_hook)(uint32_t ea, uint32_t size);
  * Guest memory keeps the original. The video backend turns it on with the
  * render target scale (spu_edge_vp_set); PS3RECOMP_EDGE_VP=0 = never; the job
  * replays (no backend) never scale. */
-extern int g_spu_edge_vp_on;
+extern SPU_HIDDEN int g_spu_edge_vp_on;
 extern float g_spu_edge_vp_sx, g_spu_edge_vp_sy;
 void spu_edge_vp_set(float sx, float sy);
 static inline void spu_edge_vp_be_f32_scale(uint8_t* q, float k)
@@ -82,8 +86,15 @@ static inline void spu_edge_viewport_scale(uint8_t* p)
     spu_edge_vp_be_f32_scale(p + 80, sx);  spu_edge_vp_be_f32_scale(p + 84, sy);    /* viewportScales x, y */
     spu_edge_vp_be_f32_scale(p + 96, sx);  spu_edge_vp_be_f32_scale(p + 100, sy);   /* viewportOffsets x, y */
 }
+/* The Switch build tests the size before the (acquire) load of the switch: a GET of any other size, nearly all of them, then
+ * never pays for the load. Both tests are pure; the verdict is the same. */
+#ifdef __SWITCH__
+#  define SPU_EDGE_VP_SIZE_FIRST(n) (n) == 128u &&
+#else
+#  define SPU_EDGE_VP_SIZE_FIRST(n)
+#endif
 #define SPU_EDGE_VP_AFTER_GET(ls, n) \
-    do { if (__builtin_expect(__atomic_load_n(&g_spu_edge_vp_on, __ATOMIC_ACQUIRE), 0) && (n) == 128u) \
+    do { if (SPU_EDGE_VP_SIZE_FIRST(n) __builtin_expect(__atomic_load_n(&g_spu_edge_vp_on, __ATOMIC_ACQUIRE), 0) && (n) == 128u) \
              spu_edge_viewport_scale(ls); } while (0)
 extern uint32_t g_spu_put_rsx_lo, g_spu_put_rsx_hi;
 extern int g_spu_put_rsx_exact;
@@ -263,7 +274,7 @@ static inline int mfc_is_fence(uint32_t cmd)
  * (the PUT poison scan), the context's MFC engine is found from a hint
  * instead of a scan of the slot table, and spu_overlay_note_get rules out
  * more GETs before walking the overlay sources. 0 = the old path. */
-extern volatile int g_spu_dma_lean;
+extern SPU_HIDDEN volatile int g_spu_dma_lean;
 static inline int spu_poison_dma_on(void)
 {
     static int s = -1;
@@ -864,6 +875,7 @@ static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t e
          * find the pushbuffer; NULL for every title that does not. */
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+        PS3_JOBWAIT_HOOK(ea, size);   /* PS3_MAIN_JOBWAIT: after the copy and the lock-line stripes, wakes a parked job poll */
         /* SPU_PUT_RANGE=lo,hi (hex): log PUTs overlapping [lo,hi) -- which job,
          * where in its LS, and the first words -- to name a stray writer. */
         { static _Atomic int s_pr = -1; static _Atomic uint32_t s_lo, s_hi; static int s_n;
@@ -984,6 +996,206 @@ static inline int spu_dma_fast(void)
     return v && g_spu_dma_lean;
 }
 
+/* PS3_SPU_XFER_LEAN (default 1; 0 = mfc_do_transfer_lean as it was, kept below): mfc_do_transfer_lean runs once
+ * per GET and PUT of a job (2.5 million a second in combat). One function held both directions, the validation, the
+ * copy, the overlay note, the PUT's reservation walk and its coherence notifications, plus the code of its rarest
+ * cases -- two fprintf reports, the LS watch walk, the sync-line PUT report, the committed-page test's
+ * VirtualQuery path -- so it built a 0xB0-byte frame and saved ten registers on every transfer (console run 91:
+ * the function it was compiled into, mfc_do_transfer, 0.6% of all worker samples, much of it prologue and
+ * epilogue). Here the validation is a small inline function, the two directions are two functions, and the rare
+ * work is a call out of line (noinline, cold) made under exactly the same tests; the committed-page test is the two
+ * bit tests of mfc_ea_range_committed's own fast path, inline, and a page whose bit is not yet set takes
+ * mfc_ea_range_committed, unchanged. The same checks run in the same order with the same results and the same
+ * effects on guest memory, the local store and the engine; only where the rare work lives has moved. */
+#ifndef PS3_SPU_XFER_LEAN
+#  ifdef __SWITCH__
+#    define PS3_SPU_XFER_LEAN 1
+#  else
+#    define PS3_SPU_XFER_LEAN 0     /* the PC builds keep upstream's mfc_do_transfer_lean */
+#  endif
+#endif
+#if PS3_SPU_XFER_LEAN
+static __attribute__((noinline, cold)) void mfc_lean_log_rejected(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                   uint32_t size, uint32_t cmd)
+{
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 8))
+        fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
+                        " cmd=0x%X lsa=0x%05X ea=0x%08X size=%u\n",
+                spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cmd,
+                lsa, (uint32_t)ea, size);
+}
+static __attribute__((noinline, cold)) void mfc_lean_log_uncommitted(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                      uint32_t size, uint32_t cmd)
+{
+    static int s_warned = 0;
+    if (PS3_LOG_FIRST(s_warned, 32))
+        fprintf(stderr, "[spu-dma] SKIP %s img=%d pc=0x%05X lsa=0x%05X ea=0x%08X "
+                "size=%u%s (EA not committed -- bad/garbage DMA target)\n",
+                mfc_is_get(cmd) ? "GET" : "PUT", spu->image_id,
+                (uint32_t)spu->pc & SPU_LS_MASK, lsa, (uint32_t)ea, size,
+                (size <= 8 && ((uint32_t)ea & (size - 1))) ? " MISALIGNED" : "");
+}
+/* mfc_ea_range_committed's body, out of line: a page not yet known to be committed (the VirtualQuery path) */
+static __attribute__((noinline)) int mfc_ea_committed_miss(uint64_t ea, uint32_t size)
+{
+    return mfc_ea_range_committed(ea, size);
+}
+/* mfc_ea_range_committed for a nonzero size: the two committed-page bit tests inline, the function for anything else */
+static inline __attribute__((always_inline)) int mfc_ea_committed_fast(uint64_t ea, uint32_t size)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    const uint32_t e = (uint32_t)ea;
+    if (__builtin_expect(vm_base != 0 && (uint64_t)e + (uint64_t)size <= 0x100000000ull, 1)) {
+        const uint32_t p0 = e >> 16, p1 = (e + size - 1) >> 16;
+        if (((__atomic_load_n(&g_vm_page_bitmap[p0 >> 3], __ATOMIC_ACQUIRE) >> (p0 & 7)) & 1) &&
+            (p0 == p1 || ((__atomic_load_n(&g_vm_page_bitmap[p1 >> 3], __ATOMIC_ACQUIRE) >> (p1 & 7)) & 1)))
+            return 1;
+    }
+    return mfc_ea_committed_miss(ea, size);
+}
+static __attribute__((noinline, cold)) void mfc_lean_ls_watch_get(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                   uint32_t size)
+{
+    int _n; unsigned* _w = spu_ls_watch_list(&_n);
+    for (int _i = 0; _i < _n; _i++) {
+        if (_w[_i] >= lsa && _w[_i] < lsa + size) {
+            const uint8_t* q = &spu->ls[_w[_i] & (SPU_LS_MASK & ~0xFu)];
+            if (!spu_ls_watch_ring_dma(spu, _w[_i], (uint32_t)ea, size, q)) {
+                fprintf(stderr, "[spu-watch DMA-GET 0x%05X <- ea=0x%08X sz=%u img=%d] "
+                        "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                        _w[_i], (uint32_t)ea, size, spu->image_id,
+                        q[0],q[1],q[2],q[3], q[4],q[5],q[6],q[7],
+                        q[8],q[9],q[10],q[11], q[12],q[13],q[14],q[15]);
+                fflush(stderr);
+            }
+        }
+    }
+}
+static __attribute__((noinline, cold)) void mfc_lean_sync_put(spu_context* spu, uint32_t b, uint32_t ea, uint32_t size,
+                                                               const uint8_t* ls_ptr)
+{
+    if ((uint32_t)ea < b + 0xC0 && (uint32_t)ea + size > b + 0x40) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 64)) {
+            uint32_t sn = ((uint32_t)spu->ls[0x1C8]<<24)|((uint32_t)spu->ls[0x1C9]<<16)|
+                          ((uint32_t)spu->ls[0x1CA]<<8)|spu->ls[0x1CB];
+            const uint8_t* lp = (const uint8_t*)ls_ptr;
+            fprintf(stderr, "[sync-PUT] spuNum=%u pc=0x%05X ea=0x%08X (sync+0x%X) row={%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X}\n",
+                    sn, (uint32_t)spu->pc, (uint32_t)ea, (uint32_t)ea - b,
+                    lp[0],lp[1],lp[2],lp[3],lp[4],lp[5],lp[6],lp[7],
+                    lp[8],lp[9],lp[10],lp[11],lp[12],lp[13],lp[14],lp[15]);
+        }
+    }
+}
+/* mfc_do_transfer_raw's checks with SPU_DMA_LAX unset: 1 = the transfer may go on (*plsa is then masked to the local
+ * store), 0 = *rc is mfc_do_transfer_lean's return value */
+static inline __attribute__((always_inline)) int mfc_lean_check(spu_context* spu, uint32_t* plsa, uint64_t ea,
+                                                                 uint32_t size, uint32_t cmd, int* rc)
+{
+    uint32_t lsa = *plsa;
+    if (size == 0) { *rc = 0; return 0; }
+    if ((size > 0x4000) || (size >= 16 && (size & 15)) || (((lsa ^ (uint32_t)ea) & 15) != 0) ||
+        (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u)) {
+        mfc_lean_log_rejected(spu, lsa, ea, size, cmd);
+        *rc = 0; return 0;
+    }
+    if (size > MFC_MAX_DMA_SIZE) { *rc = -1; return 0; }
+    lsa &= SPU_LS_MASK;
+    if ((uint64_t)lsa + (uint64_t)size > (uint64_t)SPU_LS_SIZE) { *rc = -1; return 0; }
+    if (!mfc_ea_committed_fast(ea, size)) {
+        mfc_lean_log_uncommitted(spu, lsa, ea, size, cmd);
+        *rc = -1; return 0;
+    }
+    *plsa = lsa;
+    return 1;
+}
+static __attribute__((noinline, unused)) int mfc_lean_get(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+{
+    int rc;
+    if (!mfc_lean_check(spu, &lsa, ea, size, cmd, &rc)) return rc;
+    uint8_t* ls_ptr = &spu->ls[lsa];
+    uint8_t* ea_ptr = vm_base + (uint32_t)ea;
+    { extern int g_cri_video_dma;
+      if (spu->image_id == 22 && size > 0x100)
+          g_cri_video_dma = 1; }
+    spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
+    SPU_EDGE_VP_AFTER_GET(ls_ptr, size);   /* (edgevp) */
+    { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+      spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+    /* no SPU_LS_WATCH (known once read): no out-of-line list call per GET */
+    if (__builtin_expect(g_spu_ls_watch_n != 0, 0)) mfc_lean_ls_watch_get(spu, lsa, ea, size);
+    return 0;
+}
+static __attribute__((noinline, unused)) int mfc_lean_put(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+{
+    int rc;
+    if (!mfc_lean_check(spu, &lsa, ea, size, cmd, &rc)) return rc;
+    uint8_t* ls_ptr = &spu->ls[lsa];
+    uint8_t* ea_ptr = vm_base + (uint32_t)ea;
+    /* mfc_do_transfer_raw's PUT: the same copy-and-notify protocol. */
+    extern int  spu_coh_is_reserved(uint32_t);
+#if PS3_SPU_PUT_COH_INLINE
+#define SPU_PUT_RESV(a) spu_coh_is_reserved_inl(a)
+#else
+#define SPU_PUT_RESV(a) spu_coh_is_reserved(a)
+#endif
+    extern void spu_coh_notify_write_except(uint32_t, const void*);
+    extern uint64_t spu_lockline_mask_ea(uint32_t);
+    extern uint64_t spu_lockline_mask_range(uint32_t, uint32_t);
+    extern void spu_lockline_lock_mask(uint64_t);
+    extern void spu_lockline_unlock_mask(uint64_t);
+    uint32_t a0 = (uint32_t)ea & ~127u;
+    uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
+    int span_reserved = 0;
+    for (uint32_t a = a0; ; a += 128u) {
+        if (SPU_PUT_RESV(a)) { span_reserved = 1; break; }
+        if (a == a1) break;
+    }
+    if (span_reserved) {
+        const uint64_t llm = spu_lockline_mask_range((uint32_t)ea, size);
+        spu_lockline_lock_mask(llm);
+        spu_put_copy((uint32_t)ea, (uint8_t*)ea_ptr, ls_ptr, size);   /* (critic2) */
+        for (uint32_t a = a0; ; a += 128u) {
+            if (SPU_PUT_RESV(a)) spu_coh_notify_write_except(a, spu);
+            if (a == a1) break;
+        }
+        spu_lockline_unlock_mask(llm);
+    } else {
+        spu_put_copy((uint32_t)ea, (uint8_t*)ea_ptr, ls_ptr, size);   /* (critic2) */
+        for (uint32_t a = a0; ; a += 128u) {
+            if (SPU_PUT_RESV(a)) {
+                const uint64_t llm = spu_lockline_mask_ea(a);
+                spu_lockline_lock_mask(llm);
+                spu_coh_notify_write_except(a, spu);
+                spu_lockline_unlock_mask(llm);
+            }
+            if (a == a1) break;
+        }
+    }
+    { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+      if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+    PS3_JOBWAIT_HOOK(ea, size);   /* PS3_MAIN_JOBWAIT: after the copy and the lock-line stripes, wakes a parked job poll */
+    { extern uint32_t g_barrier_sync_watch;
+      const uint32_t b = g_barrier_sync_watch;
+      if (__builtin_expect(b != 0, 0)) mfc_lean_sync_put(spu, b, (uint32_t)ea, size, (const uint8_t*)ls_ptr); }
+    return 0;
+}
+static __attribute__((noinline, cold, unused)) int mfc_lean_neither(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                    uint32_t size, uint32_t cmd)
+{
+    int rc;                                  /* neither GET nor PUT: the checks, and nothing to transfer */
+    if (!mfc_lean_check(spu, &lsa, ea, size, cmd, &rc)) return rc;
+    return 0;
+}
+static inline __attribute__((always_inline)) int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                      uint32_t size, uint32_t cmd)
+{
+    if (mfc_is_get(cmd)) return mfc_lean_get(spu, lsa, ea, size, cmd);
+    if (mfc_is_put(cmd)) return mfc_lean_put(spu, lsa, ea, size, cmd);
+    return mfc_lean_neither(spu, lsa, ea, size, cmd);
+}
+#else
 static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t ea,
                                        uint32_t size, uint32_t cmd)
 {
@@ -1082,6 +1294,7 @@ static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t 
         }
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+        PS3_JOBWAIT_HOOK(ea, size);   /* PS3_MAIN_JOBWAIT: after the copy and the lock-line stripes, wakes a parked job poll */
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (b && (uint32_t)ea < b + 0xC0 && (uint32_t)ea + size > b + 0x40) {
@@ -1099,6 +1312,8 @@ static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t 
     }
     return 0;
 }
+
+#endif /* PS3_SPU_XFER_LEAN */
 
 /* Every GET/PUT data transfer goes through here: with the job recorder on
  * (spu_jobrec.h, PS3_JOBREC / PS3_JOBREPLAY) a job being recorded logs its

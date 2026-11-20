@@ -9,7 +9,7 @@ Nothing of the game is in this repository: you build it from **your own copy**, 
 
 ## Status
 
-**hz-0.116** builds two launchers for Atmosphère title takeover. The opening, bridge reveal and early city are playable. Heavy scenes still have uneven frame pacing and occasional audio crackle. The first appearance of an effect can pause while shaders compile.
+**hz-0.119** builds two launchers for Atmosphère title takeover. It decodes packed normals in batches and disables the desktop mouse-camera hooks. The last console-tested build, hz-0.117, reached the opening, bridge reveal and early city. Heavy scenes still have uneven frame pacing and occasional audio crackle. The first appearance of an effect can pause while shaders compile.
 
 A 20-second hardware capture on hz-0.111 measured **8.20 game FPS** in a stationary tower view with 6,720 draws per frame. The median frame took 119.9 ms. The render thread spent about 91 ms per frame processing graphics commands. This run used a 1785 MHz CPU and 960 × 540 internal rendering. The FPS figure counts frames produced by the game and excludes interpolated frames.
 
@@ -67,7 +67,7 @@ PS3RECOMP_RENDER_SCALE=0.75
 PS3RECOMP_UPSCALE=fsr
 ```
 
-FSR scales each rendered frame to the output size. LSFG can insert an interpolated frame between game frames. It requires the optional native SDK at build time and your own copy of `Lossless.dll` on the SD card. The port can run without either. [LSFG build options and DLL location](lsfg/README.md)
+FSR scales each rendered frame to the output size. When enabled, LSFG defaults to 3× and can present one, two or three interpolated images between game frames. Select 2×, 3× or 4× with `PS3RECOMP_LSFG_MULTIPLIER` in `env.txt`. It requires the optional native SDK at build time and your own copy of `Lossless.dll` on the SD card. The port can run without either. [LSFG build options and DLL location](lsfg/README.md)
 
 ## How it is built
 

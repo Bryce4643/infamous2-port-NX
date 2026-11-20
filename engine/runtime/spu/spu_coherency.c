@@ -592,6 +592,25 @@ void spu_process_barrier(void)
         syscall(__NR_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
+#elif defined(__SWITCH__)
+/* hz-0.131 (audit 2026-11-20): the Switch had only a local fence here, so a PPU store still in another
+ * core's store buffer could slip past a line's first reservation (a rare lost update or hang, never
+ * logged). hz_process_barrier (switch/horizon/src/hz_tls.c) pauses and resumes every other thread,
+ * which takes each core through the kernel. PS3_SPU_PROC_BARRIER=0 = the old local fence. */
+void hz_process_barrier(void) __attribute__((weak));
+void spu_process_barrier(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("PS3_SPU_PROC_BARRIER");
+        on = !(e && e[0] == '0') && hz_process_barrier;
+        fprintf(stderr, "[spu-coh] process-wide barrier on first line reservation: %s\n",
+                on ? "on (pause/resume every thread)" : "off (local fence only)");
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (on) hz_process_barrier();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
 #else
 void spu_process_barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 #endif

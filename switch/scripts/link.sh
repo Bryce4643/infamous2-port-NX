@@ -5,7 +5,7 @@
 set -u
 R="$(cd "$(dirname "$0")/../.." && pwd)"
 S="$R/switch"
-B="$R/work/build-switch"
+B="${HZ_PGO_BUILD:-${HZ_PROFILE_USE_BUILD:-$R/work/build-switch}}"
 DKP=/opt/devkitpro
 CC=$DKP/devkitA64/bin/aarch64-none-elf-gcc
 O="$B/horizon"
@@ -13,13 +13,16 @@ E="$R/engine"
 [ -f "$B/build.ninja" ] || { echo "== FAILED: no work/build-switch: run switch/build.sh compile first"; exit 1; }
 mkdir -p "$O"
 objs=""
+pgo_flags=""
+if [ -n "${HZ_PGO_BUILD:-}" ]; then pgo_flags="-DHZ_RENDERER_PGO"; fi
+if [ -n "${HZ_PROFILE_USE_BUILD:-}" ]; then pgo_flags="-DHZ_RENDERER_PROFILE_USE"; fi
 lsfg_flags=""
 if [ -n "${SWITCH_LSFG_SDK:-}" ]; then lsfg_flags="-DHZ_HAS_LSFG=1"; fi
 
 for src in "$S"/horizon/src/*.c; do
     obj="$O/$(basename "$src" .c).o"
     "$CC" -c -O2 -g -std=gnu17 -Wall -Wextra -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
-        -ffunction-sections -D__SWITCH__ $lsfg_flags -isystem "$S/horizon/include" -isystem $DKP/libnx/include \
+        -ffunction-sections -D__SWITCH__ $pgo_flags $lsfg_flags -isystem "$S/horizon/include" -isystem $DKP/libnx/include \
         -isystem $DKP/portlibs/switch/include -I "$E/libs/video" -I "$E/runtime/spu" -I "$E/runtime/ppu" \
         -o "$obj" "$src" || { echo "== FAILED: $src"; exit 1; }
     objs="$objs $obj"
@@ -40,8 +43,8 @@ if [ ! -f "$VK" ] || [ $DKP/portlibs/switch/lib/libvulkan.a -nt "$VK" ]; then
     $DKP/devkitA64/bin/aarch64-none-elf-objcopy --weaken-symbol=munmap --weaken-symbol=posix_memalign \
         --weaken-symbol=syscall $DKP/portlibs/switch/lib/libvulkan.a "$VK" || { echo "== FAILED: weakening libvulkan.a"; exit 1; }
 fi
-python3 -I "$S/scripts/switch_link.py" "$B" $objs "$VK" -lexpat -lzstd -lz \
-    -Wl,--wrap=main -Wl,--wrap=threadCreate -Wl,--wrap=pthread_attr_setstacksize \
+python3 -I "$S/scripts/switch_link.py" "$B" $objs "$@" "$VK" -lexpat -lzstd -lz \
+    -Wl,--wrap=main -Wl,--wrap=threadCreate -Wl,--wrap=pthread_attr_setstacksize -Wl,--wrap=getenv \
     -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach -Wl,--wrap=pthread_exit -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=rename -Wl,--wrap=nwindowQueueBuffer \
     -Wl,--wrap=SDL_OpenAudioDevice -Wl,--wrap=SDL_PauseAudioDevice -Wl,--wrap=SDL_CloseAudioDevice \
     -Wl,--wrap=SDL_QueueAudio -Wl,--wrap=SDL_GetQueuedAudioSize \
@@ -59,10 +62,19 @@ fi
 # With a NACP and an icon: launchers that build forwarders refuse an NRO without them. The version shown in the
 # homebrew menu is the one compiled in (HZ_VERSION in hz_build.h).
 VERSION=$(sed -n 's/^#define HZ_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
+if [ -n "${HZ_PROFILE_USE_BUILD:-}" ]; then
+    VERSION=$(sed -n 's/^#define HZ_PROFILE_USE_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
+fi
+if [ -n "${HZ_PGO_BUILD:-}" ]; then
+    VERSION=$(sed -n 's/^#define HZ_PGO_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
+    $DKP/tools/bin/nacptool --create "inFAMOUS 2 renderer training" "ps3recomp / Horizon layer" "$VERSION" "$B/Infamous2Recomp.nacp" &&
+        $DKP/tools/bin/elf2nro "$B/Infamous2Recomp.elf" "$B/Infamous2Recomp.nro" --nacp="$B/Infamous2Recomp.nacp" --icon=$DKP/libnx/default_icon.jpg
+    exit $?
+fi
 $DKP/tools/bin/nacptool --create "inFAMOUS 2 port" "ps3recomp / Horizon layer" "${VERSION:-hz-unknown}" "$B/Infamous2Recomp.nacp" \
     && $DKP/tools/bin/elf2nro "$B/Infamous2Recomp.elf" "$B/Infamous2Recomp.nro" \
         --nacp="$B/Infamous2Recomp.nacp" --icon=$DKP/libnx/default_icon.jpg || exit 1
 $DKP/tools/bin/nacptool --create "inFAMOUS 2 port (no logs)" "ps3recomp / Horizon layer" "${VERSION:-hz-unknown}" "$B/Infamous2Recomp-quiet.nacp" \
     && $DKP/tools/bin/elf2nro "$B/Infamous2Recomp.elf" "$B/Infamous2Recomp-quiet.nro" \
         --nacp="$B/Infamous2Recomp-quiet.nacp" --icon=$DKP/libnx/default_icon.jpg || exit 1
-echo "== linked: work/build-switch/Infamous2Recomp.nro and Infamous2Recomp-quiet.nro ($VERSION); next switch/build.sh sdcard <dir>"
+echo "== linked: $B/Infamous2Recomp.nro and $B/Infamous2Recomp-quiet.nro ($VERSION)"

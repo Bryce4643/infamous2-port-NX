@@ -38,6 +38,7 @@ using WithQueue = std::function<VkResult(const QueueOperation&)>;
 using LogCallback = std::function<void(const char* message)>;
 
 struct Options {
+  unsigned output_multiplier;
   // Path of the personally supplied Lossless.dll the shaders are read from.
   std::string shader_dll_path;
   // Path of the backend pipeline cache; empty disables it.

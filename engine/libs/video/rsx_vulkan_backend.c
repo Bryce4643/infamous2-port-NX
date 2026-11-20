@@ -50,6 +50,9 @@
 
 #include "rsx_vulkan_backend.h"
 #include "vk_staging_copy.h"
+#ifdef __SWITCH__
+#include "vk_index_stage.h"
+#endif
 #include "rsx_vertex_fetch.h"
 #include "rsx_texture_layout.h"
 #include "rsx_vp_decompiler.h"
@@ -180,18 +183,50 @@ static VkResult vk_measured_idle_wait(VkDevice device)
 /* GPU timestamp profiler (PS3RECOMP_VK_GPU_PROF): what each interval recorded. The
  * call-like macros count; the loader's assignments (no parentheses) are untouched,
  * and a macro does not expand inside itself, so the real pointer is called. */
+#ifdef __SWITCH__
+#include "vk_shadow_spirv.h"
+static _Thread_local u32 vk_shadow_pending_count;
+static void vk_shadow_flush(void);
+static inline void vk_order_shadow(void)
+{
+    if (__builtin_expect(vk_shadow_pending_count != 0, 0)) vk_shadow_flush();
+}
+#define VK_ORDER_SHADOW() vk_order_shadow()
+#else
+#define VK_ORDER_SHADOW() ((void)0)
+#endif
 static u32 s_gp_ops[8];
-#define pvkCmdCopyImage(...)              (s_gp_ops[0]++, pvkCmdCopyImage(__VA_ARGS__))
-#define pvkCmdCopyBufferToImage(...)      (s_gp_ops[1]++, pvkCmdCopyBufferToImage(__VA_ARGS__))
-#define pvkCmdCopyImageToBuffer(...)      (s_gp_ops[2]++, pvkCmdCopyImageToBuffer(__VA_ARGS__))
-#define pvkCmdClearColorImage(...)        (s_gp_ops[3]++, pvkCmdClearColorImage(__VA_ARGS__))
-#define pvkCmdClearDepthStencilImage(...) (s_gp_ops[4]++, pvkCmdClearDepthStencilImage(__VA_ARGS__))
-#define pvkCmdBlitImage(...)              (s_gp_ops[5]++, pvkCmdBlitImage(__VA_ARGS__))
-#define pvkCmdPipelineBarrier(...)        (s_gp_ops[6]++, pvkCmdPipelineBarrier(__VA_ARGS__))
-#define pvkCmdDrawIndexed(...)            (s_gp_ops[7]++, pvkCmdDrawIndexed(__VA_ARGS__))
-#define pvkCmdDraw(...)                   (s_gp_ops[7]++, pvkCmdDraw(__VA_ARGS__))
+#define pvkCmdCopyImage(...)              (VK_ORDER_SHADOW(), s_gp_ops[0]++, pvkCmdCopyImage(__VA_ARGS__))
+#define pvkCmdCopyBufferToImage(...)      (VK_ORDER_SHADOW(), s_gp_ops[1]++, pvkCmdCopyBufferToImage(__VA_ARGS__))
+#define pvkCmdCopyImageToBuffer(...)      (VK_ORDER_SHADOW(), s_gp_ops[2]++, pvkCmdCopyImageToBuffer(__VA_ARGS__))
+#define pvkCmdClearColorImage(...)        (VK_ORDER_SHADOW(), s_gp_ops[3]++, pvkCmdClearColorImage(__VA_ARGS__))
+#define pvkCmdClearDepthStencilImage(...) (VK_ORDER_SHADOW(), s_gp_ops[4]++, pvkCmdClearDepthStencilImage(__VA_ARGS__))
+#define pvkCmdBlitImage(...)              (VK_ORDER_SHADOW(), s_gp_ops[5]++, pvkCmdBlitImage(__VA_ARGS__))
+#define pvkCmdPipelineBarrier(...)        (VK_ORDER_SHADOW(), s_gp_ops[6]++, pvkCmdPipelineBarrier(__VA_ARGS__))
+#define pvkCmdDrawIndexed(...)            (VK_ORDER_SHADOW(), s_gp_ops[7]++, pvkCmdDrawIndexed(__VA_ARGS__))
+#define pvkCmdDraw(...)                   (VK_ORDER_SHADOW(), s_gp_ops[7]++, pvkCmdDraw(__VA_ARGS__))
 
 /* PS3RECOMP_VK_THREADED: vkCmd* recording on a second thread (vk_threaded_rec.h) */
+#ifdef __SWITCH__
+#define pvkBeginCommandBuffer(...) (VK_ORDER_SHADOW(), pvkBeginCommandBuffer(__VA_ARGS__))
+#define pvkCmdBeginRenderPass(...) (VK_ORDER_SHADOW(), pvkCmdBeginRenderPass(__VA_ARGS__))
+#define pvkCmdBindDescriptorSets(...) (VK_ORDER_SHADOW(), pvkCmdBindDescriptorSets(__VA_ARGS__))
+#define pvkCmdBindIndexBuffer(...) (VK_ORDER_SHADOW(), pvkCmdBindIndexBuffer(__VA_ARGS__))
+#define pvkCmdBindPipeline(...) (VK_ORDER_SHADOW(), pvkCmdBindPipeline(__VA_ARGS__))
+#define pvkCmdBindVertexBuffers(...) (VK_ORDER_SHADOW(), pvkCmdBindVertexBuffers(__VA_ARGS__))
+#define pvkCmdCopyQueryPoolResults(...) (VK_ORDER_SHADOW(), pvkCmdCopyQueryPoolResults(__VA_ARGS__))
+#define pvkCmdEndRenderPass(...) (VK_ORDER_SHADOW(), pvkCmdEndRenderPass(__VA_ARGS__))
+#define pvkCmdPushConstants(...) (VK_ORDER_SHADOW(), pvkCmdPushConstants(__VA_ARGS__))
+#define pvkCmdResetQueryPool(...) (VK_ORDER_SHADOW(), pvkCmdResetQueryPool(__VA_ARGS__))
+#define pvkCmdSetDepthBias(...) (VK_ORDER_SHADOW(), pvkCmdSetDepthBias(__VA_ARGS__))
+#define pvkCmdSetScissor(...) (VK_ORDER_SHADOW(), pvkCmdSetScissor(__VA_ARGS__))
+#define pvkCmdSetStencilReference(...) (VK_ORDER_SHADOW(), pvkCmdSetStencilReference(__VA_ARGS__))
+#define pvkCmdSetViewport(...) (VK_ORDER_SHADOW(), pvkCmdSetViewport(__VA_ARGS__))
+#define pvkCmdWriteTimestamp(...) (VK_ORDER_SHADOW(), pvkCmdWriteTimestamp(__VA_ARGS__))
+#define pvkEndCommandBuffer(...) (VK_ORDER_SHADOW(), pvkEndCommandBuffer(__VA_ARGS__))
+#define pvkQueueSubmit(...) (VK_ORDER_SHADOW(), pvkQueueSubmit(__VA_ARGS__))
+#define pvkResetCommandBuffer(...) (VK_ORDER_SHADOW(), pvkResetCommandBuffer(__VA_ARGS__))
+#endif
 #include "vk_threaded_rec.h"
 #include "rsx_split.h"          /* (rsx-par) g_rsx_drain_end_hook (PS3RECOMP_VK_BT) */
 
@@ -658,6 +693,9 @@ static struct {
     int          recording;              /* s_vk.cmd holds batched work       */
     u32          draws;                  /* engine draws in the open batch    */
     vk_buffer    varena, iarena, uarena; /* vertex / index / uniform arenas   */
+#ifdef __SWITCH__
+    vk_index_stage_cache index_stage;
+#endif
     vk_buffer    sarena;                 /* transfer staging (uploads, depth copies) */
     vk_buffer    garena;                 /* GPU-local bounce for image -> buffer -> image copies */
     VkDeviceSize vcur, icur, ucur, ualign, scur, gcur;
@@ -1451,6 +1489,9 @@ static void vk_batch_completed(void)
         if (s_batch.draws > s_batch.max_draws) s_batch.max_draws = s_batch.draws;
         s_batch.draws = 0;
         s_batch.vcur = s_batch.icur = s_batch.ucur = s_batch.scur = s_batch.gcur = 0;
+#ifdef __SWITCH__
+        vk_index_stage_retire_if(&s_batch.index_stage, 1);
+#endif
         s_batch.zrgba_pending = 0;
         s_batch.light_pending = s_batch.ssao_pending = 0;
         for (u32 k = 0; k < s_batch.n_dead_fb; k++)
@@ -1521,6 +1562,9 @@ static int vk_batch_arena(vk_buffer* b, VkDeviceSize need, VkDeviceSize floor_si
                           VkBufferUsageFlags usage)
 {
     if (b->buf && b->size >= need) return 0;
+#ifdef __SWITCH__
+    vk_index_stage_retire_if(&s_batch.index_stage, b == &s_batch.iarena);
+#endif
     VkDeviceSize size = b->size ? b->size * 2 : floor_size;
     while (size < need) size *= 2;
     vk_destroy_buffer(b);
@@ -6379,7 +6423,14 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
 #define VK_ENG_TOPOLOGIES 5
 #define VK_ENG_FB_CACHE   256   /* (rsx5) was 64: when full every framebuffer is dropped (the open pass ends) */
 
+#ifdef __SWITCH__
+struct vk_shadow_variants;
+static void vk_shadow_release(struct vk_shadow_variants *);
+#endif
 typedef struct vk_eng_pipe {
+#ifdef __SWITCH__
+    struct vk_shadow_variants *shadow;
+#endif
     int                 used;
     VkShaderModule      vs, fs;
     rsx_be_render_state rs;
@@ -6961,6 +7012,9 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
             if (P->variant_neg[t][k]) pvkDestroyPipeline(s_vk.device, P->variant_neg[t][k], NULL);
     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+#ifdef __SWITCH__
+    vk_shadow_release(P->shadow);
+#endif
     if (P->fs_neg) pvkDestroyShaderModule(s_vk.device, P->fs_neg, NULL);
     memset(P, 0, sizeof *P);
     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
@@ -8612,6 +8666,9 @@ static struct {
     VkPipeline pipe; VkDescriptorSet set; VkViewport vp; VkRect2D sc; u32 sref;
     VkBuffer vb, ib; VkDeviceSize vo, io; u32 icount;
 } s_fdc;
+#ifdef __SWITCH__
+#include "vk_shadow_instances.inc"
+#endif
 
 static int vk_eng_samples_target(u32 texture_mask, const u32* textures,
                                  const vk_eng_obj* objects, u32 depth,
@@ -8769,7 +8826,14 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
             !(set = vk_eng_batch_set(s_batch.uarena.buf)))
             return;
         if (vertices) vk_staging_copy((u8*)s_batch.varena.ptr + voff, vertices, (size_t)vbytes);
-        if (ibytes) vk_staging_copy((u8*)s_batch.iarena.ptr + ioff, indices, (size_t)ibytes);
+        if (ibytes) {
+            size_t copy_bytes = (size_t)ibytes;
+#ifdef __SWITCH__
+            copy_bytes = vk_select_index_slice(&s_batch.index_stage, &s_batch.icur, &ioff,
+                                               indices, index_count);
+#endif
+            vk_staging_copy((u8*)s_batch.iarena.ptr + ioff, indices, copy_bytes);
+        }
         VK_BST(3);
         if (ranged) {
             if (vk_eng_cwin(uoff, lead, ub, epoch0, ucur0, &uoff, &ps_dyn)) return;
@@ -8898,6 +8962,12 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
         if (br) bias_set = 0;
     }
     const VkDescriptorSet input = P->fbf_in && s_ropt.pl ? s_fbfin_cur : VK_NULL_HANDLE;
+#ifdef __SWITCH__
+    const int shadow_candidate=batched && has_idx && !input && !P->sblend && !P->fbf_mask && !P->fbf_in;
+    if (shadow_candidate && known && cont &&
+        vk_shadow_join(P,pipe,set,vbuf,voff,ibuf,ioff,index_count,ubase,ps_dyn))
+        goto shadow_recorded;
+#endif
     { const u32 dyn[2] = { (u32)ubase, (u32)ps_dyn };
       vk_eng_bind_descriptor_set(known, vk_descriptor_reuse_on(), set, dyn, input); }
     if (input) {
@@ -8921,7 +8991,11 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
     if (has_idx) { s_ecs.ib = ibuf; s_ecs.io = ioff; }
     else if (!known) { s_ecs.ib = VK_NULL_HANDLE; s_ecs.io = 0; }
     if (has_idx) {
+#ifdef __SWITCH__
+        vk_shadow_draw(shadow_candidate,P,(u32)topology-1u,pipe,set,vbuf,voff,ibuf,ioff,index_count,ubase,ps_dyn);
+#else
         pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+#endif
     } else {
         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
     }
@@ -8934,6 +9008,9 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
             else         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
         }
     }
+#ifdef __SWITCH__
+shadow_recorded:
+#endif
     VK_BST(6);
     if (__builtin_expect(s_fdc.on, 0)) {   /* (fastdraw) VERIFY: what this draw recorded */
         s_fdc.drawn = 1; s_fdc.cont = cont; s_fdc.known = known; s_fdc.rec = rec;
@@ -9057,12 +9134,22 @@ static void vk_fd_record(u32 vb, u32 vertex_count, u32 stride, u32 ib, u32 index
     VK_BST(4);
     s_batch.merged++;                                                     /* the pass continued */
     const u64 mg_t0 = s_mg.on > 0 ? vk_mg_tsc() : 0;
+#ifdef __SWITCH__
+    vk_eng_pipe *p=&s_epipe[s_fdt.pid-1u];
+    if (vk_shadow_join(p,s_fdt.pipe,s_fdt.set,b,o,ibb,io,index_count,ubase,ps_dyn))
+        goto shadow_fast_recorded;
+#endif
     { const u32 dyn[2] = { (u32)ubase, (u32)ps_dyn };
       vk_eng_bind_descriptor_set(1, vk_descriptor_reuse_on(), s_fdt.set, dyn, VK_NULL_HANDLE); }
     if (s_ecs.vb != b || s_ecs.vo != o) pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &b, &o);
     if (s_ecs.ib != ibb || s_ecs.io != io) pvkCmdBindIndexBuffer(s_vk.cmd, ibb, io, VK_INDEX_TYPE_UINT32);
     s_ecs.vb = b; s_ecs.vo = o; s_ecs.ib = ibb; s_ecs.io = io;
+#ifdef __SWITCH__
+    vk_shadow_draw(1,p,s_fdt.topology-1u,s_fdt.pipe,s_fdt.set,b,o,ibb,io,index_count,ubase,ps_dyn);
+shadow_fast_recorded:
+#else
     pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+#endif
     VK_BST(6);
     if (s_mg.on > 0) {   /* PS3RECOMP_VK_MERGE_STATS, as the body counts it */
         s_mg.t_rec += vk_mg_tsc() - mg_t0;
@@ -9668,6 +9755,9 @@ static void vk_pass_record(VkRenderPass rp, VkFramebuffer fb, VkPipeline pipe, V
 static void vk_fif_advance(void)
 {
     const u32 out = s_fif_cur, in = out ^ 1u;
+#ifdef __SWITCH__
+    vk_index_stage_retire_if(&s_batch.index_stage, 1);
+#endif
 #define FIF_SW(f) s_fif_bs[out].f = s_batch.f; s_batch.f = s_fif_bs[in].f;
     FIF_SW(varena) FIF_SW(iarena) FIF_SW(uarena) FIF_SW(sarena) FIF_SW(garena)
     FIF_SW(n_dead_fb) FIF_SW(n_dead_img)
@@ -10897,6 +10987,9 @@ void rsx_vulkan_backend_shutdown(void)
         }
         memset(s_batch_sets, 0, sizeof s_batch_sets);
         ++s_dset_gen;
+#ifdef __SWITCH__
+        vk_index_stage_retire_if(&s_batch.index_stage, 1);
+#endif
         vk_shadow_query_destroy();
         vk_postfx_shutdown();            /* [postfx] */
         vk_guest_shutdown();

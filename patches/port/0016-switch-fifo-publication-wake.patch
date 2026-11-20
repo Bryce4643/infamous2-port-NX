@@ -1,0 +1,35 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -127,9 +127,9 @@
+ int      cellGcm_take_flip_pending(void);
+ void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
+ #ifdef __SWITCH__
+-int      cellGcm_fifo_work_ready(void);
++void     hz_fifo_configure_wake(int enabled);
+ void     cellGcm_route_enable(void);
+-void     cellGcm_route_sleep(unsigned us, int ready);
++void     hz_fifo_frame_wait(unsigned us, int check_ready, int route_timing);
+ #endif
+ unsigned cellGcm_flip_request_count(void);
+ int      cellGcm_drain_sema_blocked(void);
+@@ -312,6 +312,8 @@
+     const bool route_timing = route_setting && !strcmp(route_setting, "1");
+     if (route_timing) cellGcm_route_enable();
+     const int skip_ready_sleep = !(ready_skip_env && *ready_skip_env == '0');
++    const char* put_wake_env = getenv("PS3RECOMP_GCM_PUT_WAKE");
++    hz_fifo_configure_wake(rsx_ok && skip_ready_sleep && !(put_wake_env && *put_wake_env == '0'));
+ #endif
+     /* PS3_HOT_QOS=1: this thread walks the FIFO and encodes every draw; keep
+      * it on a performance core alongside the SPU threads (lv2_register.c). */
+@@ -344,10 +346,7 @@
+              * plain Sleep. */
+             cellGcm_fifo_kick_wait((unsigned)((us + 999) / 1000));
+ #elif defined(__SWITCH__)
+-            if (route_timing)
+-                cellGcm_route_sleep(us, rsx_ok && skip_ready_sleep && cellGcm_fifo_work_ready());
+-            else if (!rsx_ok || !skip_ready_sleep || !cellGcm_fifo_work_ready())
+-                usleep((useconds_t)us);
++            hz_fifo_frame_wait(us, rsx_ok && skip_ready_sleep, route_timing);
+ #else
+             usleep((useconds_t)us);
+ #endif

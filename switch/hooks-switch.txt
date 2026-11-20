@@ -1,0 +1,8 @@
+# inFAMOUS 2 v1.04: function entries that get a run-time hook slot in the Switch lift, ON TOP of cheats/hooks.txt
+# (PPU_HOOK_FILE_EXTRA, switch/scripts/lift.sh; toolkit tools/ppu_fastpath.py). The runtime fills them with native
+# replacements: engine/runtime/ppu/ppu_scan_native.h (PS3_MAIN_SCAN_NATIVE; codex-work/2026-11-20/main-scan-native/RESULT.md).
+# An empty slot costs a load and a never-taken branch per call. One "<hex address>" per line.
+0038ABF8   # "is this job token done": generation byte -> row -> min of 7 u16 lanes >= ticket; r3 object, r4 token
+00032F24   # job object status (1 running / 2 done): token at +0x610, count at +0x66C; calls 0038ABF8; r3 object
+00323D8C   # status of an entity's job (virtual call or 00032F24 on +0x190); returns 2 = done -> completion calls
+0029A8EC   # drain: walks the pending-token list at obj+0x40144 until it is empty (a busy wait; it never sleeps)

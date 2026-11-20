@@ -854,7 +854,11 @@ constexpr uint32_t kGameInvX = kG + 0x640, kGameInvY = kG + 0x641;
 constexpr float kRadPerCount = 0.0008f, kAimViewRatio = 0.2553f / 0.4831f;
 constexpr float kStickEps = 1e-6f;
 enum { CAM_NONE, CAM_FREE, CAM_AIM };
+#ifdef __SWITCH__
+constexpr bool s_mouse_hook = false;
+#else
 bool s_mouse_hook = true;
+#endif
 #ifdef PS3_MOUSE_CAMERA_HAVE_TEE
 bool s_mouse_tee = true;         /* the tee (cellPad provider 2): the mouse stays the stick for the rest of the game */
 #else
@@ -2443,11 +2447,13 @@ struct Init {
          * update hook stays only while something needs it. Plain play: no env, and after
          * that first update every slot is empty again. */
         if (const char* e = getenv("PS3_FIX_RING_LAP")) { s_fix_ring = e[0] != '0'; s_fix_ring_force = !strcmp(e, "force"); }
+#ifndef __SWITCH__
         if (const char* e = getenv("PS3_MOUSE_CAM_HOOK")) s_mouse_hook = e[0] != '0';   /* [mouse] */
 #ifdef PS3_MOUSE_CAMERA_HAVE_TEE
         if (const char* e = getenv("PS3_MOUSE_TEE")) s_mouse_tee = e[0] != '0';         /* [mouse] GitHub #27 */
 #endif
         s_mouse_probe = getenv("PS3_MOUSE_PROBE") ? atoi(getenv("PS3_MOUSE_PROBE")) : 0;
+#endif
         if (const char* e = getenv("PS3_FOV_HOOK")) s_fov_hook = e[0] != '0';             /* [fov] */
         s_fov_probe = getenv("PS3_FOV_PROBE") ? atoi(getenv("PS3_FOV_PROBE")) : 0;
         ps3_setting_register("PS3_FOV", fov_apply);   /* the menu's Display page > Camera (PS3_FOV is read after main) */

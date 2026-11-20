@@ -1,0 +1,48 @@
+#!/bin/bash
+# Replay test of the native all-pass loops of the reverb (relocmod_0090ce80 loops A 0x12B0 and C 0x14F8) against the lifted loops, through the
+# engine's own dispatch code (x86-64 host, AVX2 + FMA).
+#   run_test_allpass.sh [cases] [seed] [san|plain] [mode: 0 replay (default), 1 the native's check run, 2 benchmark]
+#   MUTATE=1..4  builds the native with one deliberate error (a negative control: the run must FAIL):
+#                1 loop 1's fs operands swapped, 2 loop 2 skips the store of A at P1, 3 loop 1 carries r15 one slot too far, 4 loop 2 reads D from P2 + 4 instead of P2 + 8
+#   MUTATE_MATCHER=1  takes the resident_code / code_base clause out of the engine's matcher (the run92 bug): must FAIL.
+set -eu
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+R="$(cd "$HERE/../../../.." && pwd)"
+OUT="${OUT:-$R/work/aud-test-allpass}"
+CASES="${1:-20000}"; SEED="${2:-1}"; SAN="${3:-san}"; MODE="${4:-0}"
+LIFT="$R/work/port-switch/spu/relocmod_0090ce80"
+[ -f "$LIFT/spu_recomp.c" ] || { echo "no $LIFT/spu_recomp.c: the Switch lift first"; exit 1; }
+mkdir -p "$OUT"
+FLAGS="-mavx2 -mfma -msse4.1 -DSPU_LS_FASTPATH=1 -DSPU_FLOAT_RZ_ONLY=1 -fno-strict-aliasing -fwrapv -ffp-contract=off -w"
+INC="-I$R/engine/runtime/spu -I$R/engine/include -I$R/engine/runtime/ppu -I$R/engine/runtime/memory -I$R/engine/runtime/syscalls -I$R/engine/runtime/platform -I$LIFT -I$HERE/.."
+if [ "$SAN" = san ]; then OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"; else OPT="-O2"; fi
+RFLAGS="-I$OUT -I$HERE"
+python3 -I "$HERE/extract_real_dispatch.py" "$R/engine/runtime/spu/spu_channels.c" "$OUT/real_dispatch.inc"
+if [ -n "${MUTATE_MATCHER:-}" ]; then
+    [ -f "$OUT/spu_native_dispatch.inc" ] || cp "$R/engine/runtime/spu/spu_native_dispatch.inc" "$OUT/spu_native_dispatch.inc"   # the matcher lives there
+    python3 -I - "$OUT/spu_native_dispatch.inc" <<'PYEOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+import re
+t = re.sub(r"\|\|\s*spu_native_reloc_running\([^)]*\)", "", s)
+if t == s: sys.exit("MUTATE_MATCHER: the matcher text was not found")
+open(p, "w").write(t)
+PYEOF
+fi
+python3 -I "$HERE/../patch_lifted.py" allpass-twin "$LIFT/spu_recomp.c" "$OUT/lifted_allpass.c"
+cp "$HERE/../aud_allpass_native.c" "$HERE/../aud_common.h" "$HERE/../aud_float.h" "$HERE/../aud_ops.h" "$OUT/"
+if [ -n "${MUTATE:-}" ]; then
+    case "$MUTATE" in
+    1) sed -i 's/aud_fma(aud_fs(X, W1), c, W0)/aud_fma(aud_fs(W1, X), c, W0)/' "$OUT/aud_allpass_native.c" ;;
+    2) sed -i 's/        aud_st32(ls, P1, A);/        (void)A;/' "$OUT/aud_allpass_native.c" ;;
+    3) sed -i 's/add_all_lanes(ctx, 15, 4u \* k);/add_all_lanes(ctx, 15, 4u * k + 4u);/' "$OUT/aud_allpass_native.c" ;;
+    4) sed -i 's/D = aud_ld32(ls, P2 + 8u);/D = aud_ld32(ls, P2 + 4u);/' "$OUT/aud_allpass_native.c" ;;
+    esac
+    cmp -s "$HERE/../aud_allpass_native.c" "$OUT/aud_allpass_native.c" && { echo "mutation $MUTATE did not change the source"; exit 1; }
+fi
+cp "$HERE/test_aud_allpass.c" "$OUT/test_aud_allpass.c"
+gcc $OPT $FLAGS $INC -c "$OUT/lifted_allpass.c" -o "$OUT/lifted_allpass.o"
+gcc $OPT $FLAGS $RFLAGS -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I"$OUT" $INC -c "$OUT/test_aud_allpass.c" -o "$OUT/test_aud_allpass.o"
+gcc $OPT -c "$HERE/stubs.c" -o "$OUT/stubs.o"
+gcc $OPT "$OUT/test_aud_allpass.o" "$OUT/lifted_allpass.o" "$OUT/stubs.o" -o "$OUT/test_aud_allpass" -lm
+ASAN_OPTIONS=detect_leaks=0 "$OUT/test_aud_allpass" "$CASES" "$SEED" "$MODE"

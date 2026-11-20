@@ -319,6 +319,15 @@ typedef struct rsx_dsp_texture {
     u32 border_color;
 } rsx_dsp_texture;
 void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out);
+typedef struct {
+    u32 registers[8];
+    u32 size1;
+} rsx_texture_slot_words;
+/* The caller owns the snapshot and its decoded output. Force on first use or
+ * when the output may have been replaced. unit is a valid fragment slot. */
+int rsx_dsp_refresh_texture_slot(const rsx_dispatch* rsx, u32 unit,
+                                 rsx_texture_slot_words* saved, rsx_dsp_texture* out, int force);
+
 
 /* Vertex-texture units (NV4097_SET_VERTEX_TEXTURE_* at
  * 0x900 + unit*0x20). Transform-program TXL instructions use these for

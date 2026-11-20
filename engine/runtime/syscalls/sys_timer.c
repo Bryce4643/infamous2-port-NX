@@ -3,6 +3,7 @@
  */
 
 #include "sys_timer.h"
+#include "ps3_jobwait.h"   /* PS3_MAIN_JOBWAIT: ps3_jobwait_usleep */
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "sys_event.h"
 #include "../memory/vm.h"
@@ -288,6 +289,12 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       if (_ps > 0 && usec == 1000) { _ps--;
         extern void ppu_log_host_chain(const char*);
         ppu_log_host_chain("usleep1ms"); } }
+
+    /* PS3_MAIN_JOBWAIT=1 (ps3_jobwait.c): a usleep(1) issued by one of inFAMOUS 2's SPU job-completion poll loops
+     * (func_0038B43C / func_0038AAB8 / func_0038AA14, recognised by the guest return address) parks on the polled
+     * sync row until an SPU write to it makes the loop's exit condition true, or PS3_MAIN_JOBWAIT_US passes. The
+     * loop re-checks the condition itself, so only the timing of the return changes. Off: one call that returns 0. */
+    if (ps3_jobwait_usleep(ctx, usec)) return CELL_OK;
 
 #ifdef _WIN32
     /* PS3_USLEEP_EARLY_US=<m> (default 250; 0 = the two timer paths below as they

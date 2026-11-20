@@ -33,12 +33,16 @@ computes -- only the order and number of tests change.
                     entry's value from the ELF, while the runtime vouches for it per entry
                     (g_ppu_toc_dirty: checked against guest memory at start, set by any
                     store into the TOC); else the load (see toc_setup).
+  PPU_MM_GATE=1     (ppu-gate; needs PPU_MM) a function's entry copy of the gates is one 16-byte
+                    object the runtime publishes before any guest code (ppu_mm_gate.h), and the
+                    range test is one compare: see _GATE_OLD below (runtime/ppu/tests/test_ppu_gate.py).
   PPU_VMX_CLEAN, PPU_VMX_INT, PPU_FP_SINGLE, PPU_FP_CVT (ppu-vmx, 2026-11-10): the
                     dataflow fast paths of tools/ppu_vmx_flow.py, applied after these.
 
 Two run-time switches for a title's own code (cheats agent, 2026-11-09), each read from a
 file of title knowledge kept with the title, not here (both unset = the lift as before):
   PPU_HOOK_FILE=<file>   a hook slot at chosen function entries (see _hooks)
+  PPU_HOOK_FILE_EXTRA=<file>  more hook slots, same form (a port's own list; the union is used)
   PPU_PATCH_FILE=<file>  run-time alternatives for single instructions (see patch_line)
 """
 import os
@@ -145,7 +149,11 @@ static inline const uint8_t* ppu_run_chk(const ppu_mm* m, const uint8_t* p, uint
 #define PPU_RR32(r, o, a) (_rk##r ? ppu_run_ld32(PPU_RUN_P(r, o, a, 4)) : vm_read32(a))
 #define PPU_RR64(r, o, a) (_rk##r ? ppu_run_ld64(PPU_RUN_P(r, o, a, 8)) : vm_read64(a))
 """
-_RE_LOAD_ONLY = r"vm_(read)(8|16|32|64)\((?=ctx->gpr\[(\d+)\](?: \+ (-?0x[0-9A-Fa-f]+|-?\d+))?[,)])"
+# PPU_VM_RUNS_LOADS leaves r2 (the TOC base) alone: its loads are PPU_TOC_FOLD's, the entry's value from the ELF
+# while the runtime vouches for it -- no memory access at all -- and a run would make each one a load (ppu-gate,
+# 2026-11-19: the first lift with both turned 87k folded loads back into memory loads).
+_RE_LOAD_ONLY_WAS = r"vm_(read)(8|16|32|64)\((?=ctx->gpr\[(\d+)\](?: \+ (-?0x[0-9A-Fa-f]+|-?\d+))?[,)])"   # ppu_nv_dirty's, loads only
+_RE_LOAD_ONLY = _RE_LOAD_ONLY_WAS.replace("ctx->gpr\\[(\\d+)\\]", "ctx->gpr\\[(?!2\\])(\\d+)\\]")
 
 
 def tune_nv(mod):
@@ -153,7 +161,7 @@ def tune_nv(mod):
     if _on("PPU_VM_RUNS_LOADS"):
         if not (_on("PPU_MM") and _on("PPU_NV_LOCALS")):
             raise RuntimeError("PPU_VM_RUNS_LOADS needs PPU_MM=1 and PPU_NV_LOCALS=1")
-        if mod.RE_RUN_ACC.pattern.replace("(read|write)", "(read)") != _RE_LOAD_ONLY:
+        if mod.RE_RUN_ACC.pattern.replace("(read|write)", "(read)") not in (_RE_LOAD_ONLY_WAS, _RE_LOAD_ONLY):   # (the second: tuned already)
             raise RuntimeError("PPU_VM_RUNS_LOADS: ppu_nv_dirty's access pattern changed; update ppu_fastpath.py")
         mod.RE_RUN_ACC = re.compile(_RE_LOAD_ONLY)
         mod.RUNS_ON = True
@@ -321,6 +329,85 @@ def _toc_header() -> str:
             "(uint64_t)(val) : vm_read64((r) + (d)))\n" % (t["base"], t["lo"], t["hi"]))
 
 
+# PPU_MM_GATE=1 (ppu-gate, 2026-11-19; needs PPU_MM): a lifted function's entry copy of the gates
+# (ppu_mm_take) read six globals -- vm_base, vm_inline_ok, ppu_vm_size, ppu_hle_inject_base and the
+# two coherence pointers, each through the GOT on a PIE build -- and did ~10 instructions of
+# arithmetic on them, and the results (base, span, poll word, two pointers, the page map's base)
+# pinned that many callee-saved registers for the whole function: ~25 of the ~40 instructions a
+# small lifted function ran before its first guest access, and 5 of the 12 registers it saved.
+# The runtime computes the same three values once, before any guest code (ppu_run ->
+# ppu_mm_gate_refresh, runtime/ppu/ppu_mm_gate.h), into g_ppu_mm_gate; ppu_mm_take copies that
+# 16-byte object.  The two coherence pointers leave the copy (the slow paths read the globals).
+# The range test is one 32-bit compare, (uint32_t)(ea - 0x10000) < span, with span = the old
+# span - 7 (the old test ea + n <= hi for n <= 8): it turns away the last 7 bytes below hi too,
+# which then take the out-of-line accessor -- the reference semantics, so only speed differs --
+# and it is 0 (everything out of line) while a diagnostic is armed, as before.
+# runtime/ppu/tests/test_ppu_gate.py (old header text vs new, randomised gate states and addresses).
+_GATE_OLD = """\
+typedef struct ppu_mm { uint8_t* vb; int64_t span; uint32_t poll; int* armed; unsigned char* bits; } ppu_mm;
+static inline ppu_mm ppu_mm_take(void)
+{
+    const uint32_t hi = (ppu_vm_size != 0 && ppu_vm_size < 0xE0000000u) ? ppu_vm_size : 0xE0000000u;
+    ppu_mm m;
+    m.vb = vm_base;
+    m.span = vm_inline_ok ? (int64_t)(hi - 0x10000u) : 0;
+    m.poll = ppu_hle_inject_base + 0x2008u;
+    m.armed = g_spu_coh_armed;
+    m.bits = g_spu_coh_bitmap;
+    return m;
+}
+/* [ea, ea + n) inside [0x10000, 0x10000 + span); below 0x10000 the 32-bit
+ * subtraction wraps past any span, and a span of 0 turns everything away. */
+static inline int vm_mm_in(const ppu_mm* m, uint32_t ea, uint32_t n)
+{
+    return (int64_t)(uint32_t)(ea - 0x10000u) <= m->span - (int64_t)n;
+}
+"""
+_GATE_NEW = """\
+/* PPU_MM_GATE (ppu-gate): the gates come from one runtime-published object, see ppu_fastpath.py */
+#ifndef PPU_MM_GATE_DEFINED
+#define PPU_MM_GATE_DEFINED
+typedef struct __attribute__((aligned(16))) ppu_mm_gate { uint8_t* vb; uint32_t span; uint32_t poll; } ppu_mm_gate;
+#endif
+#ifdef __cplusplus
+extern "C" ppu_mm_gate g_ppu_mm_gate;
+#else
+extern ppu_mm_gate g_ppu_mm_gate;
+#endif
+typedef struct ppu_mm { uint8_t* vb; uint32_t span; uint32_t poll; } ppu_mm;
+static inline ppu_mm ppu_mm_take(void)
+{
+    ppu_mm m;
+    m.vb = g_ppu_mm_gate.vb;
+    m.span = g_ppu_mm_gate.span;
+    m.poll = g_ppu_mm_gate.poll;
+    return m;
+}
+/* [ea, ea + n) inside [0x10000, hi): span is hi - 0x10000 - 7, so for n <= 8 (every access) it is
+ * one compare; below 0x10000 the 32-bit subtraction wraps past any span, and a span of 0 turns
+ * everything away.  A longer n (an access run) also tests its own end. */
+static inline int vm_mm_in(const ppu_mm* m, uint32_t ea, uint32_t n)
+{
+    const uint32_t x = ea - 0x10000u;
+    return x < m->span && (n <= 8u || (uint64_t)x + n <= (uint64_t)m->span + 7u);
+}
+"""
+
+
+def _gate_rewrite(text: str) -> str:
+    """PPU_MM_GATE on the header text with the PPU_MM block (ST_LEAN or not, MOVBE/PMAP or not)."""
+    if _GATE_OLD not in text:
+        raise RuntimeError("PPU_MM_GATE needs PPU_MM=1 (or the lifter's ppu_mm_take / vm_mm_in changed; update ppu_fastpath.py)")
+    text = text.replace(_GATE_OLD, _GATE_NEW)
+    # the slow paths' reservation test read the pointers from the copy; now from the globals
+    text = text.replace("__atomic_load_n(m->armed, __ATOMIC_ACQUIRE)", "__atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE)")
+    text = text.replace("&m->bits[line >> 3]", "&g_spu_coh_bitmap[line >> 3]")
+    text = text.replace("(const uint32_t*)m->bits + (ea >> 12)", "(const uint32_t*)g_spu_coh_bitmap + (ea >> 12)")
+    if "m->bits" in text or "m->armed" in text:
+        raise RuntimeError("PPU_MM_GATE: a use of the copy's coherence pointers is left; update ppu_fastpath.py")
+    return text
+
+
 def header_preamble(text: str) -> str:
     """The lifted code's header (ppu_recomp.h) with the switched-on rewrites."""
     if _on("PPU_ST_LEAN"):
@@ -335,6 +422,8 @@ def header_preamble(text: str) -> str:
             raise RuntimeError("PPU_ST_PMAP / PPU_MOVBE need PPU_MM=1 (or the lifter's PPU_MM accessors changed; "
                                "update ppu_fastpath.py)")
         text = text[:i] + (_toc_header() if toc else "") + _mm_block(movbe, pmap, toc) + text[j + len(_MM_ACC_END):]
+    if _on("PPU_MM_GATE"):
+        text = _gate_rewrite(text)
     return text
 
 
@@ -649,12 +738,15 @@ def _hooks() -> set:
     global _hook_set
     if _hook_set is None:
         _hook_set = set()
-        path = os.environ.get("PPU_HOOK_FILE", "")
-        if path:
-            for ln in open(path, encoding="utf-8"):
-                ln = ln.split("#")[0].strip()
-                if ln:
-                    _hook_set.add("func_%08X" % int(ln.split()[0], 16))
+        # PPU_HOOK_FILE_EXTRA (ppu-scan, 2026-11-20): a second file of the same form, for a port's own native
+        # replacements (switch/hooks-switch.txt: runtime/ppu/ppu_scan_native.h) next to the cheats' list.
+        for var in ("PPU_HOOK_FILE", "PPU_HOOK_FILE_EXTRA"):
+            path = os.environ.get(var, "")
+            if path:
+                for ln in open(path, encoding="utf-8"):
+                    ln = ln.split("#")[0].strip()
+                    if ln:
+                        _hook_set.add("func_%08X" % int(ln.split()[0], 16))
     return _hook_set
 
 

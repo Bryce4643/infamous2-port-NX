@@ -366,8 +366,26 @@ static int dl_consts_ok(u32 prim)
      * cache hit, so its packets had one, and a draw whose packets had several
      * (dc.idx_mixed) never equals it */
     if (memcmp(dc.idx, d->idx, (size_t)d->n_idx * sizeof dc.idx[0])) return 0;
-    if (!s_dl.layout.stride || !eng_pair_on() || !eng_ic_on() || !eng_vc_on()) return 0;
+    const int pmode = eng_pair_mode();
+    if (!s_dl.layout.stride || !pmode || !eng_ic_on() || !eng_vc_on()) return 0;
     const eng_ic_entry* e = d->ic;
+    if (pmode == 2) {
+        /* (no tracker) the same checks, the index runs validated by hashing them as
+         * eng_ic_probe does. The pair memo goes first: it checks the IO mapping,
+         * and the remembered run pointers are read only after it. */
+        if (e->key != d->ic_key || !e->ibuf || e->unhashed || !e->seen || e->skip_until > g.frames ||
+            e->content != d->ic_content || e->lo != d->lo || e->span != d->span ||
+            e->n_src != d->n_src || e->n_draw != d->n_draw)
+            return 0;
+        if (eng_pair_try(e, d->psig, &s_dl.layout) != d->pv) return 0;
+        u64 c = RSX_INDEX_HASH_SEED;
+        for (u32 b = 0; b < d->n_idx; b++) {
+            const u64 bytes = (u64)dc.idx[b].count * d->esz;
+            c = eng_hash_span(d->runs[b], bytes, c);
+            ds_ic_hashed += bytes;
+        }
+        return c == e->content;
+    }
     if (e->key != d->ic_key || !e->ibuf || !e->wt_ok || e->unhashed || !e->seen || e->skip_until > g.frames ||
         e->content != e->wt_content || e->content != d->ic_content || e->lo != d->lo || e->span != d->span ||
         e->n_src != d->n_src || e->n_draw != d->n_draw)
@@ -595,7 +613,7 @@ static void dl_consts_take(void)
     eng_ic_entry* e = d->ic;
     eng_vc_entry* pv = d->pv;
     const u32 base_index = eng_idx_base();   /* (minimap2) the packets' (dl_consts_ok: one, the last draw's) */
-    s_ic_cur = e; s_ic_hit = 1; s_ic_ranged = 0; s_ic_cur_content = e->wt_content;
+    s_ic_cur = e; s_ic_hit = 1; s_ic_ranged = 0; s_ic_cur_content = e->content;   /* = e->wt_content (dl_consts_ok) */
     ENG_IC_PREDICT(e);
     ds_ic_wt_clean++;
     dc.n_refs = e->span; dc.n_source_refs = e->n_src; dc.refs_remapped = 1; dc.n_cuts = 0;
@@ -617,7 +635,7 @@ typedef struct { u32 n_refs, n_src, vid, vbase, lazy, vbuf; const eng_ic_entry* 
 static void dl_consts_predict(dl_cpred* p)
 {
     const dl_dcs* d = &s_dl.dcs;
-    p->ic = d->ic; p->content = d->ic->wt_content;
+    p->ic = d->ic; p->content = d->ic->content;
     p->n_refs = d->ic->span; p->n_src = d->ic->n_src; p->vid = d->ic->lo;
     p->vbase = eng_idx_base(); p->lazy = d->ic->span > 1u; p->vbuf = d->pv->vbuf;
 }

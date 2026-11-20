@@ -52,6 +52,8 @@ static char* s_log;
 static size_t s_len, s_cap;
 static u32 s_next = 1;
 static int s_bench;   /* DELTA_BENCH=<frames>: no log, that many frames (timing only) */
+static int s_steady;   /* DELTA_STEADY=1 (with DELTA_BENCH): no random events, only repeated draws with new constants (timing only) */
+static int s_pair_stress;   /* DELTA_PAIR_STRESS=1: the meshes' vertex and index bytes change, and change back, between repeated draws */
 
 static void logf_(const char* fmt, ...)
 {
@@ -454,7 +456,7 @@ static void run(void)
         for (u32 d = 0; d < 48u; d++) {
             if (d % 8u == 0u) material(d / 8u + (frame & 1u));
             /* events */
-            const u32 e = rnd(100);
+            const u32 e = s_steady ? 99u : rnd(100);
             if (e < 6) material(d / 8u + (frame & 1u));                 /* the same values again */
             else if (e < 9) m(0x0334, rnd(4));                          /* stencil ref */
             else if (e < 11) { m(0x08C0, (rnd(128) << 16) | rnd(64)); m(0x08C4, (rnd(128) << 16) | rnd(64)); }
@@ -506,6 +508,26 @@ static void run(void)
                 m(0x1740 + 3 * 4u, 2u | (4u << 4) | (16u << 8));
                 m(0x1FC0, 0u);
             }
+            if (s_pair_stress) {   /* (pair memo) bytes the memo's proof reads change under repeated draws */
+                const u32 s = rnd(24);
+                if (s == 0) put_be32(vm_base + VTX_MAIN + rnd(NVERT) * 16u + rnd(4) * 4u, f2u((float)rnd(100) / 50.0f - 1.0f));
+                else if (s == 1) put_be32(vm_base + VTX_MAIN + NVERT * 16u + rnd(NVERT) * 16u + rnd(4) * 4u, f2u((float)rnd(100) / 40.0f));
+                else if (s == 2) {   /* an index moves inside its mesh's run of vertices */
+                    const u32 i = rnd(72), v = (i / 12u) * 8u + rnd(8);
+                    vm_base[IDX_MAIN + i * 2u] = (u8)(v >> 8); vm_base[IDX_MAIN + i * 2u + 1u] = (u8)v;
+                } else if (s == 3) {   /* every index back as first written: the hash is the earlier one again */
+                    for (u32 i = 0; i < 72u; i++) {
+                        const u32 v = (i / 12u) * 8u + quad2[i % 12u];
+                        vm_base[IDX_MAIN + i * 2u] = (u8)(v >> 8); vm_base[IDX_MAIN + i * 2u + 1u] = (u8)v;
+                    }
+                } else if (s == 4) {   /* every vertex back as first written */
+                    for (u32 i = 0; i < NVERT; i++)
+                        for (u32 c = 0; c < 4; c++) {
+                            put_be32(vm_base + VTX_MAIN + i * 16u + c * 4u, f2u((float)((i * 7u + c * 3u) % 17u) / 8.0f - 1.0f));
+                            put_be32(vm_base + VTX_MAIN + NVERT * 16u + i * 16u + c * 4u, f2u((float)((i + c) % 5u) / 4.0f));
+                        }
+                }
+            }
             /* the draw: constants every draw, a mesh per pair of draws (repeats) */
             constants(rnd(4) * 4u, 4);
             const u32 mesh = (d / 2u) % 6u;
@@ -546,6 +568,8 @@ int main(int argc, char** argv)
     if (argc < 2) { printf("usage: test_rsx_draw_delta <log file> [seed]\n"); return 2; }
     if (argc > 2) s_rng = (u32)strtoul(argv[2], NULL, 0);
     { const char* b = getenv("DELTA_BENCH"); s_bench = b ? atoi(b) : 0; }
+    { const char* b = getenv("DELTA_PAIR_STRESS"); s_pair_stress = b && *b && *b != '0'; }
+    { const char* b = getenv("DELTA_STEADY"); s_steady = b && *b && *b != '0'; }
 #ifdef _WIN32
     vm_base = (u8*)VirtualAlloc(NULL, GUEST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
