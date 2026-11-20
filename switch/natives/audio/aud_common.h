@@ -15,7 +15,9 @@
 #include <string.h>
 
 #if defined(__aarch64__)
-static inline uint64_t aud_clock(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+/* cntpct_el0, not cntvct_el0: Horizon does not let a program read the virtual counter; reading it raised an
+ * exception in the audio SPURS thread on the console (runs 95/96, hz-0.131/0.132: the game hung at the intro). */
+static inline uint64_t aud_clock(void) { uint64_t v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v; }
 static inline uint64_t aud_clock_hz(void) { uint64_t v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v ? v : 19200000ull; }
 #else
 #include <time.h>
