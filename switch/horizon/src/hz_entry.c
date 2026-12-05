@@ -672,11 +672,11 @@ static unsigned cpu_mhz(void)
     if (state == 2 && R_FAILED(pcvGetClockRate(PcvModule_CpuBus, &hz))) hz = 0;
     return (unsigned)(hz / 1000000u);
 }
-static u64 s_idle_ticks[4], s_idle_at[4];
-static int s_core_busy[4] = { -1, -1, -1, -1 };     /* percent since the previous call, -1 = unknown */
+static u64 s_idle_ticks[8], s_idle_at[8];
+static int s_core_busy[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };     /* percent since the previous call, -1 = unknown */
 static void core_usage_sample(void)
 {
-    for (int core = 0; core < 4; ++core) {
+    for (int core = 0; core < 8; ++core) {
         u64 idle = 0, now;
         s_core_busy[core] = -1;
         if (!(hz_core_mask & (1ull << core))) continue;
@@ -765,6 +765,7 @@ int __wrap_main(int argc, char **argv)
     hz_core_mode = (int)env_number("HZ_CORE_MODE", 2);
     hz_thread_priority = (int)env_number("HZ_THREAD_PRIORITY", 59);
     hz_affinity_mask = env_number("HZ_AFFINITY_MASK", 0);
+    hz_preferred_mask = env_number("HZ_PREFERRED_CORES", 0);
     hz_lock_spins = (int)env_number("HZ_LOCK_SPINS", 96);
     hz_lock_yields = (int)env_number("HZ_LOCK_YIELDS", 6);
     svcGetInfo(&hz_core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
@@ -919,8 +920,8 @@ int __wrap_main(int argc, char **argv)
                 }
                 fprintf(stderr, "[hz-log] dropped_bytes=%llu io_errors=%llu\n", dropped, errors);
                 core_usage_sample();
-                fprintf(stderr, "[hz] t=%us CPU %u MHz, cores busy %d%% %d%% %d%% %d%% over the last 10 s\n", seconds, cpu_mhz(),
-                        s_core_busy[0], s_core_busy[1], s_core_busy[2], s_core_busy[3]);
+                fprintf(stderr, "[hz] t=%us CPU %u MHz, cores busy %d%% %d%% %d%% %d%% %d%% %d%% over the last 10 s\n", seconds, cpu_mhz(),
+                        s_core_busy[0], s_core_busy[1], s_core_busy[2], s_core_busy[3], s_core_busy[4], s_core_busy[5]);
                 fprintf(stderr, "[hz-clocks] t=%us GPU %u MHz, memory %u MHz (0=unavailable; read-only)\n", seconds,
                         module_clock_mhz(PcvModuleId_GPU, PcvModule_GPU),
                         module_clock_mhz(PcvModuleId_EMC, PcvModule_EMC));

@@ -10,3 +10,10 @@ PS3RECOMP_ENG_FBFETCH=1
 
 # GPU time per pass, printed every 5 s as [gpu-prof] lines (a little overhead; testing only).
 #PS3RECOMP_VK_GPU_PROF=1
+
+# The game's own detail ladder as a floor (hz_entry.c hz_detail_patch; live over cmd.txt). Step 3: LOD radius x0.7,
+# 2 shadow cascades instead of 3, full draw distance. New Marais, standing: 25.7 fps -> the game's 30 fps cap.
+HZ_DETAIL_STEP=3
+
+# Cores new game threads start on (hz_tls.c). 0 = the default: all six on Switch 2. 7 = cores 0-2 only (Switch 1).
+#HZ_PREFERRED_CORES=0

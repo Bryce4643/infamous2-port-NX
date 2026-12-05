@@ -43,15 +43,15 @@ Result __real_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack_m
  * hz_core_mode: 1 = round-robin (default), 0 = leave libnx's default. */
 int hz_core_mode = 2;
 uint64_t hz_core_mask;          /* the allowed cores, for the status screen */
-uint64_t hz_core_threads[4];    /* threads started per core */
+uint64_t hz_core_threads[8];    /* threads started per core */
 static int hz_next_core(void)
 {
     static uint32_t counter;
     u64 mask = 0;
-    int cores[4], count = 0;
+    int cores[8], count = 0;
     if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !mask) return -2;
     hz_core_mask = mask;
-    for (int core = 0; core < 4; ++core) if (mask & (1ull << core)) cores[count++] = core;
+    for (int core = 0; core < 8; ++core) if (mask & (1ull << core)) cores[count++] = core;
     if (!count) return -2;
     return cores[__atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED) % (uint32_t)count];
 }
@@ -213,6 +213,11 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
 }
 int hz_thread_priority = 59;
 uint64_t hz_affinity_mask;
+/* The cores a default-core thread is dealt its preferred core from (mode 2). Switch 1: cores 0-2, the
+ * time-sliced ones (core 3 is the system's). Switch 2 (kaiHEN, full-memory mode): the process gets six cores
+ * that all run at full speed (inf2probe: six pinned threads, equal work), and dealing only 0-2 left 3-5 to
+ * whatever the kernel migrated there. HZ_PREFERRED_CORES=<mask> overrides (0 = this default). */
+uint64_t hz_preferred_mask;
 /* Priority by thread role, called by the engine on each thread as it starts (host_place.c,
  * ps3_host_place_self). Every thread starts at hz_thread_priority (59), where Horizon time-slices
  * every 10 ms; a thread at 58 takes a core as soon as it wakes. The main PPU thread polls its SPU
@@ -294,13 +299,18 @@ Result __wrap_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack_m
     if (was_default && hz_core_mode == 1) cpuid = hz_next_core();
     if (was_default && hz_core_mode == 2 && allowed) {
         static uint32_t counter;
-        const u64 sliced = allowed & 7 ? allowed & 7 : allowed;
-        int cores[4], count = 0;
-        for (int core = 0; core < 4; ++core) if (sliced & (1ull << core)) cores[count++] = core;
+#ifdef __SWITCH2__
+        const u64 deflt = allowed;
+#else
+        const u64 deflt = allowed & 7 ? allowed & 7 : allowed;
+#endif
+        const u64 sliced = hz_preferred_mask & allowed ? hz_preferred_mask & allowed : deflt;
+        int cores[8], count = 0;
+        for (int core = 0; core < 8; ++core) if (sliced & (1ull << core)) cores[count++] = core;
         cpuid = cores[__atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED) % (uint32_t)count];
         if (hz_thread_priority >= 0 && hz_thread_priority <= 63) prio = hz_thread_priority;
     }
-    if (cpuid >= 0 && cpuid < 4) __atomic_fetch_add(&hz_core_threads[cpuid], 1, __ATOMIC_RELAXED);
+    if (cpuid >= 0 && cpuid < 8) __atomic_fetch_add(&hz_core_threads[cpuid], 1, __ATOMIC_RELAXED);
     start->entry = entry;
     start->arg = arg;
     rc = __real_threadCreate(t, hz_thread_entry, start, stack_mem, stack_sz, prio, cpuid);

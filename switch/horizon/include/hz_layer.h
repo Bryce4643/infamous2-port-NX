@@ -18,9 +18,10 @@ extern size_t hz_stack_cap_bytes;
 extern uint64_t hz_stack_clamped_count;
 extern int hz_core_mode;
 extern uint64_t hz_core_mask;
-extern uint64_t hz_core_threads[4];
+extern uint64_t hz_core_threads[8];
 extern int hz_thread_priority;
 extern uint64_t hz_affinity_mask;
+extern uint64_t hz_preferred_mask;   /* HZ_PREFERRED_CORES: cores new threads start on (0 = default) */
 extern uint64_t hz_sched_failures;
 extern int hz_lock_spins, hz_lock_yields;
 extern uint64_t hz_lock_queued;
