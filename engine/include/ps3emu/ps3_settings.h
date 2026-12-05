@@ -48,7 +48,7 @@ extern "C" {
 
 typedef int (*ps3_setting_fn)(const char* value);
 
-enum { PS3_SETTINGS_MAX = 48 };
+enum { PS3_SETTINGS_MAX = 96 };   /* (lsfglive) 48 -> 96: the Switch build registers more live settings */
 
 typedef struct {
     char lock;

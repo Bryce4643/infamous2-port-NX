@@ -116,6 +116,60 @@ static void vk_shadow_rows_copy(u8 *dest, const u8 *source, const shadow_rows *l
     for (unsigned i=0;i<layout->count;i++)
         memcpy(dest+16*i,source+16*layout->source[i],16);
 }
+/* (shrows) The rows a joined draw adds came from its constant window in the uniform arena -- write-combined
+ * memory on the Switch, where reading each 16-byte row back stalls (~4% of the Switch 2 RSX thread in the
+ * city, all at that load). The window was just filled from the draw's own CPU-side rows (vk_eng_cwin:
+ * s_e2.vs_rows over vs_first..vs_count, then the tail), or is an earlier window proven to hold the same, so
+ * the row is read there instead; a row outside both (or straddling the tail) still comes from the arena.
+ * PS3RECOMP_VK_SHADOW_CPU_ROWS (live): 1 = on (default), 0 = the arena, 2 = both, compared (differences
+ * counted in [shadow-rows] lines; the arena's bytes are used). */
+static volatile int s_shrows_mode=-1;
+static unsigned long long s_shrows_checked, s_shrows_diff;
+static int vk_shrows_apply(const char *v)
+{
+    __atomic_store_n(&s_shrows_mode,(v && *v) ? atoi(v) : 1,__ATOMIC_RELAXED);
+    return 1;
+}
+static inline int vk_shrows_mode(void)
+{
+    int m=__atomic_load_n(&s_shrows_mode,__ATOMIC_RELAXED);
+    if (__builtin_expect(m<0,0)) {
+        const char *e=getenv("PS3RECOMP_VK_SHADOW_CPU_ROWS");
+        vk_shrows_apply(e ? e : "1");
+        ps3_setting_register("PS3RECOMP_VK_SHADOW_CPU_ROWS",vk_shrows_apply);
+        m=__atomic_load_n(&s_shrows_mode,__ATOMIC_RELAXED);
+    }
+    return m;
+}
+static inline const u8 *vk_shadow_cpu_row(unsigned r)
+{
+    const u32 off=16u*r;
+    if (s_e2.vs_tail_bytes && off<s_e2.vs_tail_off+s_e2.vs_tail_bytes && off+16u>s_e2.vs_tail_off)
+        return off>=s_e2.vs_tail_off && off+16u<=s_e2.vs_tail_off+s_e2.vs_tail_bytes
+               ? s_e2.vs_tail+(off-s_e2.vs_tail_off) : NULL;
+    if (s_e2.vs_ranged && s_e2.vs_rows && r>=s_e2.vs_first && r<s_e2.vs_first+s_e2.vs_count)
+        return s_e2.vs_rows+off;
+    return NULL;
+}
+static void vk_shadow_rows_copy_draw(u8 *dest, const u8 *window, const shadow_rows *layout)
+{
+    const int mode=vk_shrows_mode();
+    if (!mode) { vk_shadow_rows_copy(dest,window,layout); return; }
+    for (unsigned i=0;i<layout->count;i++) {
+        const u8 *cpu=vk_shadow_cpu_row(layout->source[i]);
+        const u8 *arena=window+16*layout->source[i];
+        if (mode==2 && cpu) {
+            ++s_shrows_checked;
+            if (memcmp(cpu,arena,16) && (++s_shrows_diff<=8 || !(s_shrows_diff & 4095)))
+                fprintf(stderr,"[shadow-rows] CPU row %u differs from the arena's (%llu of %llu rows checked)\n",
+                        layout->source[i],s_shrows_diff,s_shrows_checked);
+            else if (!(s_shrows_checked & ((1u<<20)-1)))
+                fprintf(stderr,"[shadow-rows] %llu rows checked, %llu differ\n",s_shrows_checked,s_shrows_diff);
+            cpu=NULL;
+        }
+        memcpy(dest+16*i,cpu ? cpu : arena,16);
+    }
+}
 static int vk_shadow_join(vk_eng_pipe *p,VkPipeline pipe,VkDescriptorSet set,
                           VkBuffer vb,VkDeviceSize vo,VkBuffer ib,VkDeviceSize io,
                           u32 indices,VkDeviceSize vs,VkDeviceSize ps)
@@ -158,8 +212,8 @@ static int vk_shadow_join(vk_eng_pipe *p,VkPipeline pipe,VkDescriptorSet set,
         VkDeviceSize source=vs+16u*layout->source[i];
         if (source<packed+stride*shadow_group.capacity && source+16>packed) return 0;
     }
-    vk_shadow_rows_copy((u8*)arena->ptr+packed+stride*vk_shadow_pending_count,
-                        (u8*)arena->ptr+vs,layout);
+    vk_shadow_rows_copy_draw((u8*)arena->ptr+packed+stride*vk_shadow_pending_count,
+                             (u8*)arena->ptr+vs,layout);
     ++vk_shadow_pending_count;
     return 1;
 }

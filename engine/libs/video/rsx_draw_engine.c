@@ -397,6 +397,7 @@ typedef struct {
     u8 modded;                  /* PS3_MODS: the upload was a pack's replacement */
     u32 ws_frame;               /* (rsx5) PS3RECOMP_LIMITS: the last frame that bound it */
     u32 acct;                   /* (lowend) the bytes it adds to s_tex_bytes (span with a texture, else 0) */
+    u32 changed_frame;          /* (texrest) the last frame its content changed (or was marked changed) */
 } eng_texture;
 /* (rsx5) PS3RECOMP_LIMITS: textures bound this frame (the working set the
  * cache must hold), and PS3RECOMP_ENG_TEX_RETRY (default 1; 0 = never, as
@@ -1883,6 +1884,44 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     return XXH3_64bits(src, span);
 }
 
+/* (texrest) PS3RECOMP_ENG_TEXHASH_EVERY (live; Switch default 4, elsewhere 1 =
+ * every frame, as before). Each texture a frame binds had its sparse check
+ * every frame (and a full hash every eighth, or every frame up to 16 KB):
+ * 7% of the Switch 2 RSX thread in the city, for textures that almost never
+ * change -- what does change on the GPU side (render targets, copies) is
+ * marked by eng_tex_mark_changed. A texture whose content has not changed for
+ * ENG_TEX_SETTLE frames is now checked on one frame in N (by slot, so the
+ * work spreads; at most 2N frames apart for one bound only some frames), and
+ * hashed in full every 4N; a change, or a mark, puts it back to every frame.
+ * What it can miss: a CPU or SPU write into a settled texture shows up to N
+ * frames late (2N worst case), or 4N for a write no sparse sample sees. */
+#define ENG_TEX_SETTLE 60u
+static volatile int s_tex_every = -1;
+static u64 ds_tex_rest;
+static int eng_tex_every_apply(const char* v)
+{
+    int n = (v && *v) ? atoi(v) : 1;
+    if (n < 1) n = 1;
+    if (n > 30) n = 30;
+    __atomic_store_n(&s_tex_every, n, __ATOMIC_RELAXED);
+    return 1;
+}
+static inline u32 eng_tex_every(void)
+{
+    int n = __atomic_load_n(&s_tex_every, __ATOMIC_RELAXED);
+    if (__builtin_expect(n < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_TEXHASH_EVERY");
+#ifdef __SWITCH__
+        eng_tex_every_apply(e ? e : "4");
+#else
+        eng_tex_every_apply(e ? e : "1");
+#endif
+        ps3_setting_register("PS3RECOMP_ENG_TEXHASH_EVERY", eng_tex_every_apply);
+        n = __atomic_load_n(&s_tex_every, __ATOMIC_RELAXED);
+    }
+    return (u32)n;
+}
+
 /* A cheap per-frame change check: 64 bytes out of every 2 KB plus the last
  * 64. A rewrite of the whole texture (a video frame, a UI redraw, a streamed
  * replacement) changes it at once; a small partial write is caught by the
@@ -2267,6 +2306,7 @@ static void eng_tex_mark_changed(eng_texture* e)
     e->wt_ok = 0;
     e->last_hash_frame = g.frames - 1u;
     e->last_full_frame = g.frames - 8u;
+    e->changed_frame = g.frames;   /* (texrest) checked at once, every frame again for a while */
 }
 static void eng_mods_reload(void)
 {
@@ -3141,6 +3181,7 @@ static u64 ds_th_wt_clean, ds_vc_wt_clean, ds_ic_wt_clean;   /* rsx_wtrack: chec
 /* Drawstats and state of the vertex cache (defined with it, below dc_reset). */
 static u64 ds_vc_hit, ds_vc_miss, ds_vc_skip, ds_vc_new, ds_vc_hashed, ds_vc_ns;
 static u64 ds_vc_lazy, ds_ic_lazy, ds_pair_hit, ds_pair_miss;   /* (rsx-vtx) */
+static u64 ds_vc_sparse, ds_ic_sparse, ds_gs_same, ds_gs_full, ds_gs_rest;   /* (geomsparse) PS3RECOMP_ENG_GEOM_SPARSE */
 /* ... and of the resident index buffers (PS3RECOMP_ENG_ICACHE, below the vertex cache). */
 static u32 s_ic_used;
 static u64 s_ic_bytes;
@@ -3230,7 +3271,12 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             if (wt_clean && wt_mode == 1) { e->last_hash_frame = g.frames; ds_th_wt_clean++; }
             else if (!wt_clean) { wt_st = 0; wt_armed = rsx_wt_arm(wt_src, span, &wt_st); }
         }
-        if (e->handle && e->last_hash_frame != g.frames) {
+        const u32 tev = wt_mode ? 1u : eng_tex_every();   /* (texrest) */
+        const int settled = tev > 1u && g.frames - e->changed_frame >= ENG_TEX_SETTLE;
+        if (e->handle && e->last_hash_frame != g.frames && settled &&
+            ((g.frames + (u32)(e - g.textures)) % tev) != 0u && g.frames - e->last_hash_frame < 2u * tev) {
+            ds_tex_rest++;                       /* (texrest) not its frame: as it was */
+        } else if (e->handle && e->last_hash_frame != g.frames) {
             /* Every cached texture used to be hashed in full every frame:
              * ~950 textures, 88 MB, 2.5 ms of the RSX thread a frame in New
              * Marais, for 4 that changed. Now a sparse check every frame and
@@ -3241,7 +3287,11 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             const int full_always = __atomic_load_n(&s_texhash_full, __ATOMIC_RELAXED);
             /* Due by age, not by (frame + slot) & 7: a texture sampled only on
              * alternate frames could miss its turn for ever. */
-            int full = full_always || span <= 16384u || wt_armed || wt_clean;
+            int full = full_always || wt_armed || wt_clean || (span <= 16384u && !settled);
+            /* (texrest) a settled texture: a small one takes the sparse check too, and the full hash is
+             * due after 4 x PS3RECOMP_ENG_TEXHASH_EVERY frames instead of 8 */
+            const u32 full_age = settled && 4u * tev > 8u ? 4u * tev : 8u;
+            if (settled && span <= 16384u && g.frames - e->last_full_frame >= full_age) full = 1;
             /* The age-due full hashes are budgeted per frame: textures that
              * come into view together (a camera cut) fall due together, every
              * eighth frame -- 50-73 MB of hashing, 4-7 ms of the RSX thread,
@@ -3250,7 +3300,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
              * always goes, so no size starves. A sparse-hash change is never
              * held back. PS3RECOMP_ENG_TEXHASH_BUDGET_MB (default 12, 0 = no
              * budget). */
-            if (!full && g.frames - e->last_full_frame >= 8u) {
+            if (!full && g.frames - e->last_full_frame >= full_age) {
                 static long budget_mb = -1;
                 static u32 budget_frame = ~0u;
                 static u64 budget_left;
@@ -3277,6 +3327,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             e->last_hash_frame = g.frames;
             if (readable) e->sparse_hash = sparse;
             if (readable && hash != e->content_hash) {
+                e->changed_frame = g.frames;     /* (texrest) */
                 const int trace_upload = PS3_FT_ON();
                 const int time_upload = g.texture_timing_enabled || trace_upload;
                 const uint64_t ft_u0 = time_upload ? ps3_ft_now() : 0;
@@ -3380,6 +3431,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
     e.last_hash_frame = g.frames;
     e.ws_frame = g.frames;
     e.last_full_frame = g.frames - (index & 7u);   /* staggered: not all due on one frame */
+    e.changed_frame = g.frames;                    /* (texrest) */
     e.last_use_serial = ++g.texture_use_serial;
     const int trace_upload = PS3_FT_ON();
     const int time_upload = g.texture_timing_enabled || trace_upload;
@@ -5009,7 +5061,7 @@ static void eng_ds_frame_end(u32 frame_draws)
 {
     static u32 wf;
     if (!eng_ds_enabled()) return;
-    if (frame_draws <= 1000) { memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_th_wt_clean = ds_vc_wt_clean = ds_ic_wt_clean = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_pair_hit = ds_pair_miss = ds_vc_lazy = ds_ic_lazy = 0; return; }
+    if (frame_draws <= 1000) { memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_th_wt_clean = ds_vc_wt_clean = ds_ic_wt_clean = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_pair_hit = ds_pair_miss = ds_vc_lazy = ds_ic_lazy = 0; ds_vc_sparse = ds_ic_sparse = ds_gs_same = ds_gs_full = ds_gs_rest = 0; return; }
     if (wf++ % 30 == 0 && ds.draws) {
         const double us = 1e-3;
         fprintf(stderr,
@@ -5050,6 +5102,10 @@ static void eng_ds_frame_end(u32 frame_draws)
         fprintf(stderr, "[drawstats] (rsx-vtx) pair memo: %llu hits, %llu misses; first sightings not hashed: %llu vertex, %llu index\n",
                 (unsigned long long)ds_pair_hit, (unsigned long long)ds_pair_miss,
                 (unsigned long long)ds_vc_lazy, (unsigned long long)ds_ic_lazy);
+        fprintf(stderr, "[drawstats] (geomsparse) sampled checks passed: %llu vertex, %llu index; already proven this frame: %llu; full re-hashes of settled entries: %llu\n",
+                (unsigned long long)ds_vc_sparse, (unsigned long long)ds_ic_sparse,
+                (unsigned long long)ds_gs_same, (unsigned long long)ds_gs_full);
+        fprintf(stderr, "[drawstats] (geomsparse) resting (not checked this frame): %llu\n", (unsigned long long)ds_gs_rest);
         if (ds.span_draws)
             fprintf(stderr, "[drawstats] index ranges: %llu draws, span %.0f vs unique %.0f vertices"
                     " (%.2fx), refs %.0f; %llu draws (%.0f%%) dense (span <= 1.25 x unique)\n",
@@ -5063,7 +5119,7 @@ static void eng_ds_frame_end(u32 frame_draws)
                                             (unsigned long long)ds.fmt[t][z]);
         fprintf(stderr, "%s\n", line);
     }
-    memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_th_wt_clean = ds_vc_wt_clean = ds_ic_wt_clean = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_pair_hit = ds_pair_miss = ds_vc_lazy = ds_ic_lazy = 0;
+    memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_th_wt_clean = ds_vc_wt_clean = ds_ic_wt_clean = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_pair_hit = ds_pair_miss = ds_vc_lazy = ds_ic_lazy = 0; ds_vc_sparse = ds_ic_sparse = ds_gs_same = ds_gs_full = ds_gs_rest = 0;
 }
 
 /* Turn this group's batches into a reference list, recording a CUT rather
@@ -5093,6 +5149,11 @@ typedef struct {
     u8 wbox_ok;                  /* (dofov) wbox holds the position attribute's box (PS3RECOMP_WIDE_FILL) */
     u64 wt_stamp, wt_content;
     float wbox[6];               /* (dofov) x0 x1 y0 y1 z0 z1 of attribute 0 when the vbuf was made */
+    /* (geomsparse) PS3RECOMP_ENG_GEOM_SPARSE: the spans' sampled hash when a full hash last proved the
+     * content, the frame the vbuf was made, the frame the content was last proven, the next full hash */
+    u64 sparse;
+    u32 vbuf_frame, ok_frame, full_due;
+    u8 sparse_ok;
 } eng_vc_entry;
 /* (dofov) PS3RECOMP_WIDE_FILL: keep each cached vertex buffer's position box (only while a wide picture pins
  * a HUD: set with PS3_ASPECT_HUD_AFTER), so a pinned draw from the cache can still be measured. */
@@ -5196,6 +5257,106 @@ static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
     return XXH3_64bits_withSeed(src, (size_t)n, seed);
 }
 
+/* ---- (geomsparse) PS3RECOMP_ENG_GEOM_SPARSE ---------------------------------
+ * Without write tracking (rsx_wtrack has no page faults to work with on
+ * Horizon: a Switch 2 NRO under kaiHEN is never handed its own exceptions) the
+ * vertex cache, the index cache and the pair memo hashed every byte of every
+ * cached span at every sighting -- ~8% of the RSX thread in the city. The
+ * textures' scheme is used for geometry now: an entry whose resident buffer has
+ * stood ENG_GS_SETTLE frames (every sighting hashed in full until then, and any
+ * change dropped it) is checked with a sampled hash -- 64 bytes of every 2 KB
+ * plus the last 64, whole up to 512 bytes -- and gets a full hash again every
+ * N frames on average (spread over N/2..3N/2 by key, so a level's worth of
+ * entries settling together does not re-hash together). A sampled change goes
+ * to the full hash at once. Once proven in a frame, later sightings in the same
+ * frame (shadow cascades, the main pass) take the content as it is. What it
+ * can miss: a small write that touches no sample, for up to ~1.5 N frames.
+ * N, live (cmd.txt / the menu): Switch default 8; 0 = hash in full every time,
+ * as before (the default elsewhere, where rsx_wtrack covers this). */
+#define ENG_GS_SETTLE 8u
+static volatile int s_gs_period = -1;
+static int eng_gs_apply(const char* v)
+{
+    int p = (v && *v) ? atoi(v) : 0;
+    if (p < 0) p = 0;
+    if (p > 240) p = 240;
+    __atomic_store_n(&s_gs_period, p, __ATOMIC_RELAXED);
+    return 1;
+}
+static inline u32 eng_gs_period(void)
+{
+    int p = __atomic_load_n(&s_gs_period, __ATOMIC_RELAXED);
+    if (__builtin_expect(p < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_GEOM_SPARSE");
+#ifdef __SWITCH__
+        eng_gs_apply(e ? e : "8");
+#else
+        eng_gs_apply(e ? e : "0");
+#endif
+        ps3_setting_register("PS3RECOMP_ENG_GEOM_SPARSE", eng_gs_apply);
+        p = __atomic_load_n(&s_gs_period, __ATOMIC_RELAXED);
+    }
+    return (u32)p;
+}
+/* One span into the sampled hash chain. */
+static inline u64 eng_gs_mix(u64 h, u64 v)   /* eng_vc_mix's mixer (that one is defined further down) */
+{
+    h ^= v * 0x9E3779B97F4A7C15ull;
+    h = (h << 27) | (h >> 37);
+    return h * 0xBF58476D1CE4E5B9ull + 0x94D049BB133111EBull;
+}
+static u64 eng_gs_span(const u8* src, u64 n, u64 h)
+{
+    /* Unseeded XXH3 chained with eng_vc_mix: XXH3_64bits_withSeed past 240 bytes builds a seeded secret
+     * per call (the first build's profile: 1.4% of the RSX thread in XXH3_hashLong_64b_withSeed). */
+    enum { SB = 64, SS = 2048 };
+    if (n <= 512u) return eng_gs_mix(h, XXH3_64bits(src, (size_t)n));
+    h = eng_gs_mix(h, XXH3_64bits(src, SB));
+    for (u64 i = SS; i + SB <= n; i += SS) {
+        if (i + 8u * SS + SB <= n) __builtin_prefetch(src + i + 8u * SS, 0, 3);
+        h = eng_gs_mix(h, XXH3_64bits(src + i, SB));
+    }
+    if ((n - SB) % SS) h = eng_gs_mix(h, XXH3_64bits(src + n - SB, SB));
+    return h;
+}
+/* (geomsparse) PS3RECOMP_ENG_GEOM_EVERY (live; Switch default 4, elsewhere 1): an entry whose resident
+ * buffer has stood ENG_GS_REST_AGE frames, and whose content was proven within the last 2N frames, is checked
+ * (sampled or full) on one frame in N only, by slot; other frames take its content as it is. A rewrite of a
+ * long-settled buffer shows up to 2N frames late. 1 = every frame. */
+#define ENG_GS_REST_AGE 60u
+static volatile int s_gs_every = -1;
+static int eng_gs_every_apply(const char* v)
+{
+    int n = (v && *v) ? atoi(v) : 1;
+    if (n < 1) n = 1;
+    if (n > 30) n = 30;
+    __atomic_store_n(&s_gs_every, n, __ATOMIC_RELAXED);
+    return 1;
+}
+static inline int eng_gs_rest(u32 made_frame, u32 ok_frame, u32 slot)
+{
+    int n = __atomic_load_n(&s_gs_every, __ATOMIC_RELAXED);
+    if (__builtin_expect(n < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_GEOM_EVERY");
+#ifdef __SWITCH__
+        eng_gs_every_apply(e ? e : "4");
+#else
+        eng_gs_every_apply(e ? e : "1");
+#endif
+        ps3_setting_register("PS3RECOMP_ENG_GEOM_EVERY", eng_gs_every_apply);
+        n = __atomic_load_n(&s_gs_every, __ATOMIC_RELAXED);
+    }
+    const u32 N = (u32)n;
+    return N > 1u && g.frames - made_frame >= ENG_GS_REST_AGE && g.frames - ok_frame < 2u * N &&
+           ((g.frames + slot) % N) != 0u;
+}
+/* Frames until a settled entry's next full hash: N/2 .. 3N/2 - 1. */
+static inline u32 eng_gs_next(u32 period, u64 key)
+{
+    const u64 r = (key ^ ((u64)g.frames * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    return period / 2u + (u32)((r >> 40) % period) + 1u;
+}
+
 /* Word-at-a-time mix for the cache key (the byte-wise FNV of ~200 bytes of
  * attribute description per draw was most of the probe's cost). */
 static inline u64 eng_vc_mix(u64 h, u64 v)
@@ -5210,6 +5371,7 @@ static void eng_vc_drop(eng_vc_entry* e)
     if (e->vbuf) { g.be->vbuf_release(g.be->user, e->vbuf); s_vc_bytes -= e->bytes; }
     e->vbuf = 0; e->bytes = 0;
     e->wbox_ok = 0;   /* (dofov) */
+    e->sparse_ok = 0; e->ok_frame = 0;   /* (geomsparse) */
 }
 
 /* The table full: keep what was drawn recently, forget the rest. Skinned and
@@ -5427,6 +5589,19 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
         wt_clean = wt_clean && st == e->wt_stamp;
         if (wt_clean && wt == 1) { *content = e->wt_content; ds_vc_wt_clean++; return e; }
     }
+    /* (geomsparse) a settled resident buffer: the sampled check */
+    const u32 gsp = wt ? 0u : eng_gs_period();
+    const int gs = gsp && e->vbuf && !e->unhashed && g.frames - e->vbuf_frame >= ENG_GS_SETTLE;
+    if (gs) {
+        if (e->ok_frame == g.frames) { *content = e->content; ds_gs_same++; return e; }
+        if (e->sparse_ok && eng_gs_rest(e->vbuf_frame, e->ok_frame, (u32)(e - s_vc))) { *content = e->content; ds_gs_rest++; return e; }
+        if (e->sparse_ok && g.frames < e->full_due) {
+            u64 gh = RSX_VERTEX_HASH_SEED;
+            for (u32 k = 0; k < nr; k++)
+                gh = eng_gs_span(spans[k].begin, (uintptr_t)spans[k].end - (uintptr_t)spans[k].begin, gh);
+            if (gh == e->sparse) { e->ok_frame = g.frames; *content = e->content; ds_vc_sparse++; return e; }
+        }
+    }
     /* (rsx5) PS3RECOMP_WTRACK_ARM_SEEN (default 1; 0 = arm at every unclean
      * probe, as before): a span is protected only once its entry has been seen
      * before. Most first sightings never come back -- vertices the SPUs (Edge)
@@ -5440,6 +5615,16 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
         const u64 len = (uintptr_t)spans[k].end - (uintptr_t)spans[k].begin;
         c = eng_hash_span(spans[k].begin, len, c);
         ds_vc_hashed += len;
+    }
+    if (gs) {                                     /* (geomsparse) proven: take its samples */
+        ds_gs_full++;
+        if (c == e->content) {
+            u64 gh = RSX_VERTEX_HASH_SEED;
+            for (u32 k = 0; k < nr; k++)
+                gh = eng_gs_span(spans[k].begin, (uintptr_t)spans[k].end - (uintptr_t)spans[k].begin, gh);
+            e->sparse = gh; e->sparse_ok = 1; e->ok_frame = g.frames;
+            e->full_due = g.frames + eng_gs_next(gsp, e->key);
+        } else e->sparse_ok = 0;
     }
     if (wt_clean) {                               /* shadow mode */
         if (c != e->wt_content) { rsx_wt_report_miss("vertices", s_vcp_ms[0], (size_t)s_vcp_mn[0]); e->wt_ok = 0; }
@@ -5481,7 +5666,7 @@ static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
             }
             if (s_vc_bytes + bytes <= ENG_VC_BUDGET) {
                 e->vbuf = g.be->vbuf_create(g.be->user, dc.verts, bytes);
-                if (e->vbuf) { e->bytes = bytes; e->n = dc.n_refs; e->stride = stride; s_vc_bytes += bytes; ds_vc_new++;
+                if (e->vbuf) { e->bytes = bytes; e->n = dc.n_refs; e->stride = stride; s_vc_bytes += bytes; ds_vc_new++; e->vbuf_frame = g.frames;
                                e->wbox_ok = s_wide_box && eng_pos_box(dc.verts, &dc.layout, dc.n_refs, e->wbox); }   /* (dofov) */
             }
         }
@@ -5517,6 +5702,9 @@ typedef struct {
     u8 unhashed;                 /* (rsx-vtx) PS3RECOMP_ENG_LAZY_HASH: seen once, bytes not hashed yet */
     u16 next;                    /* PS3RECOMP_ENG_PREFETCH: the entry the next draw used, index + 1 */
     u64 wt_stamp, wt_content;
+    u64 sparse;                  /* (geomsparse) as eng_vc_entry's */
+    u32 ibuf_frame, ok_frame, full_due;
+    u8 sparse_ok;
     /* (rsx-vtx) PS3RECOMP_ENG_PAIR_MEMO: the vertex-cache entry an index-cache
      * hit drew from last time, and what it took to find it (eng_pair_try).
      * (fastdraw) ENG_PAIR_WAYS of them with PS3RECOMP_FASTDRAW2 (one without):
@@ -5557,6 +5745,7 @@ static void eng_ic_drop(eng_ic_entry* e)
 {
     if (e->ibuf) { g.be->vbuf_release(g.be->user, e->ibuf); s_ic_bytes -= (u64)e->n_draw * 4u; }
     e->ibuf = 0;
+    e->sparse_ok = 0; e->ok_frame = 0;   /* (geomsparse) */
 }
 static void eng_ic_clear(void)
 {
@@ -5684,6 +5873,18 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
         wt_clean = wt_clean && st == e->wt_stamp;
         if (wt_clean && wt == 1) { *content = e->wt_content; ds_ic_wt_clean++; return e; }
     }
+    /* (geomsparse) a settled resident list: the sampled check, as eng_vc_probe */
+    const u32 gsp = wt ? 0u : eng_gs_period();
+    const int gs = gsp && e->ibuf && !e->unhashed && g.frames - e->ibuf_frame >= ENG_GS_SETTLE;
+    if (gs) {
+        if (e->ok_frame == g.frames) { *content = e->content; ds_gs_same++; return e; }
+        if (e->sparse_ok && eng_gs_rest(e->ibuf_frame, e->ok_frame, (u32)(e - s_ic))) { *content = e->content; ds_gs_rest++; return e; }
+        if (e->sparse_ok && g.frames < e->full_due) {
+            u64 gh = RSX_INDEX_HASH_SEED;
+            for (u32 b = 0; b < dc.n_idx; b++) gh = eng_gs_span(runs[b], (u64)dc.idx[b].count * esz, gh);
+            if (gh == e->sparse) { e->ok_frame = g.frames; *content = e->content; ds_ic_sparse++; return e; }
+        }
+    }
     u64 st = 0; int armed = wt && !wt_clean && (e->seen || !eng_wt_arm_seen());   /* (rsx5) as eng_vc_probe */
     u64 c = RSX_INDEX_HASH_SEED;
     if (armed)
@@ -5693,6 +5894,15 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
         const u64 bytes = (u64)dc.idx[b].count * esz;
         c = eng_hash_span(runs[b], bytes, c);
         ds_ic_hashed += bytes;
+    }
+    if (gs) {                                     /* (geomsparse) */
+        ds_gs_full++;
+        if (c == e->content) {
+            u64 gh = RSX_INDEX_HASH_SEED;
+            for (u32 b = 0; b < dc.n_idx; b++) gh = eng_gs_span(runs[b], (u64)dc.idx[b].count * esz, gh);
+            e->sparse = gh; e->sparse_ok = 1; e->ok_frame = g.frames;
+            e->full_due = g.frames + eng_gs_next(gsp, e->key);
+        } else e->sparse_ok = 0;
     }
     if (wt_clean) {                               /* shadow mode */
         if (c != e->wt_content) { rsx_wt_report_miss("indices", eng_guest_ptr(NULL, ia_loc, ia->offset, 4), 4); e->wt_ok = 0; }
@@ -5722,7 +5932,7 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw,
             if (e->ibuf) {
                 e->n_draw = n_draw; e->lo = dc.refs[0].vertex_id;
                 e->span = dc.n_refs; e->n_src = dc.n_source_refs;
-                s_ic_bytes += (u64)n_draw * 4u; ds_ic_new++;
+                s_ic_bytes += (u64)n_draw * 4u; ds_ic_new++; e->ibuf_frame = g.frames;
             }
         }
         e->changes = 0;
@@ -5807,12 +6017,31 @@ static eng_vc_entry* eng_pair_try(const eng_ic_entry* e, u64 sig, const rsx_vert
             s_dlx_pm[3]++;
             return NULL;
         }
+        /* (geomsparse) the remembered spans are the entry's own: the same sampled check */
+        const u32 gsp = eng_gs_period();
+        const int gs = gsp && g.frames - ve->vbuf_frame >= ENG_GS_SETTLE;
+        if (gs) {
+            if (ve->ok_frame == g.frames) { ds_gs_same++; return ve; }
+            if (ve->sparse_ok && eng_gs_rest(ve->vbuf_frame, ve->ok_frame, (u32)(ve - s_vc))) { ds_gs_rest++; return ve; }
+            if (ve->sparse_ok && g.frames < ve->full_due) {
+                u64 gh = RSX_VERTEX_HASH_SEED;
+                for (u32 k = 0; k < e->pair.n[w]; k++) gh = eng_gs_span(e->pair.host[w][k], e->pair.len[w][k], gh);
+                if (gh == ve->sparse) { ve->ok_frame = g.frames; ds_vc_sparse++; return ve; }
+            }
+        }
         u64 c = RSX_VERTEX_HASH_SEED;
         for (u32 k = 0; k < e->pair.n[w]; k++) {
             c = eng_hash_span(e->pair.host[w][k], e->pair.len[w][k], c);
             ds_vc_hashed += e->pair.len[w][k];
         }
-        if (c != ve->content) { s_dlx_pm[5]++; return NULL; }
+        if (c != ve->content) { ve->sparse_ok = 0; s_dlx_pm[5]++; return NULL; }
+        if (gs) {
+            ds_gs_full++;
+            u64 gh = RSX_VERTEX_HASH_SEED;
+            for (u32 k = 0; k < e->pair.n[w]; k++) gh = eng_gs_span(e->pair.host[w][k], e->pair.len[w][k], gh);
+            ve->sparse = gh; ve->sparse_ok = 1; ve->ok_frame = g.frames;
+            ve->full_due = g.frames + eng_gs_next(gsp, ve->key);
+        }
         return ve;
     }
     if (ve->key != e->pair.vkey[w] || !ve->vbuf || !ve->wt_ok || ve->unhashed || ve->skip_until > g.frames ||
