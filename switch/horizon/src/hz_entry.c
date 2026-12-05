@@ -26,6 +26,7 @@
 #define HZ_APP "sdmc:/switch/infamous2-port"
 #include <hz_build.h>
 #include <hz_fps_hud.h>
+#include <hz_menu.h>
 #ifdef HZ_RENDERER_PGO
 int hz_renderer_pgo_checkpoint(const char *path);
 static void checkpoint_renderer(unsigned seconds)
@@ -135,9 +136,64 @@ static void hz_game_step_patch(void)
  * table still holds the disc's bytes; the game never writes it. The step in use is logged when it changes.
  * Unset or 0: the game's table. Live (Switch 2 testing): the disc's table is kept once seen, and HZ_DETAIL_STEP is
  * read again about once a second, so cmd.txt can change it while the game runs (0 puts the disc's table back). */
+static uint64_t hz_presents;   /* defined with the nwindowQueueBuffer wrap below */
+uint64_t hz_guest_frame_count(void);   /* hz_target.c: the game's own frames (flips) */
+/* (detaillive, 2026-12-05) More live knobs, read with HZ_DETAIL_STEP about once a second:
+ *   HZ_DETAIL_LOD=<0.1..1>      LOD radius scale at most this (f0; lower = lower-detail models nearer)
+ *   HZ_DETAIL_SHADOWS=<0..3>    the shadow count field at most this (fewer sun-shadow cascades)
+ *   HZ_DETAIL_FAR=<distance>    far distance at most this (the disc's steps: 1e6 down to 500)
+ *   HZ_DETAIL_CULL=<0..0.2>     screen-size cull at least this (small objects dropped sooner)
+ * Each is a ceiling on detail applied to every step of the table, so the game's own higher steps stay as
+ * low as they were. Unset or empty: that field as the step gives it.
+ *   HZ_DETAIL_AUTO=<max step>   above HZ_DETAIL_STEP: raise the floor one step per second while the screen
+ *                               gets fewer than HZ_DETAIL_AUTO_LOW pictures a second (default 27), and drop it
+ *                               one step after HZ_DETAIL_AUTO_HOLD seconds (default 6) at HZ_DETAIL_AUTO_HIGH or
+ *                               more (default 29.5). 0 / unset = off. Counted in the game's own frames (hz_guest_frame_count). */
+static double hz_env_double(const char *name, double dflt)
+{
+    const char *e = getenv(name);
+    return e && *e ? atof(e) : dflt;
+}
+static void hz_be32_put(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static uint32_t hz_be32_get(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static float hz_bef_get(const uint8_t *p) { uint32_t b = hz_be32_get(p); float f; memcpy(&f, &b, 4); return f; }
+static void hz_bef_put(uint8_t *p, float f) { uint32_t b; memcpy(&b, &f, 4); hz_be32_put(p, b); }
+#ifdef HZ_PGO_GEN
+/* The PGO training build (switch2 link.sh, SWITCH2_PGO=gen): every 60 s the counters of the instrumented code go to
+ * logs/pgo.profraw (written beside it, then renamed: a run cut short keeps the last complete one). They count from
+ * the start, so the newest file holds the whole run. */
+uint64_t __llvm_profile_get_size_for_buffer(void);
+int __llvm_profile_write_buffer(char *buffer);
+static void hz_pgo_tick(unsigned seconds)
+{
+    static unsigned last;
+    if (seconds < 60 || seconds - last < 60) return;
+    last = seconds;
+    const uint64_t size = __llvm_profile_get_size_for_buffer();
+    char *buffer = malloc(size);
+    if (!buffer) { fprintf(stderr, "[pgo] no memory for %llu bytes of counters\n", (unsigned long long)size); return; }
+    int ok = __llvm_profile_write_buffer(buffer) == 0;
+    if (ok) {
+        FILE *f = fopen(HZ_APP "/logs/pgo.profraw.tmp", "wb");
+        ok = f && fwrite(buffer, 1, size, f) == size;
+        if (f && fclose(f)) ok = 0;
+        if (ok) { remove(HZ_APP "/logs/pgo.profraw"); ok = rename(HZ_APP "/logs/pgo.profraw.tmp", HZ_APP "/logs/pgo.profraw") == 0; }
+    }
+    free(buffer);
+    fprintf(stderr, "[pgo] t=%us counters %s (%llu KiB)\n", seconds, ok ? "written to logs/pgo.profraw" : "NOT written",
+            (unsigned long long)(size >> 10));
+}
+#endif
 static void hz_detail_patch(void)
 {
-    static int saved, applied, checks;
+    static int saved, checks, auto_extra, auto_good;
+    static uint64_t applied_sig = ~0ull, last_presents, last_tick;
     static uint8_t disc[21 * 20];
     static uint32_t last_idx = 0xFFFFFFFFu;
     enum { TAB = 0x009D7224u, IDX = 0x00A6E8C0u, ENT = 20 };
@@ -152,25 +208,49 @@ static void hz_detail_patch(void)
         checks = 0;
     }
     if (checks++ % 20 == 0) {
-        const char *e = getenv("HZ_DETAIL_STEP");
-        int step = e ? atoi(e) : 0;
-        if (step < 0 || step > 20) step = 0;
-        if (step != applied) {
+        int base = (int)hz_env_double("HZ_DETAIL_STEP", 0);
+        if (base < 0 || base > 20) base = 0;
+        /* HZ_DETAIL_AUTO: pictures a second since the last check */
+        int auto_max = (int)hz_env_double("HZ_DETAIL_AUTO", 0);
+        if (auto_max > 20) auto_max = 20;
+        const uint64_t tick = armGetSystemTick(), presents = hz_guest_frame_count();   /* the game's frames: frame generation's do not count */
+        double fps = -1.0;
+        if (last_tick) {
+            const double dt = (double)armTicksToNs(tick - last_tick) / 1e9;
+            if (dt > 0.2) fps = (double)(presents - last_presents) / dt;
+        }
+        last_tick = tick; last_presents = presents;
+        if (auto_max > base && fps >= 0) {
+            const double low = hz_env_double("HZ_DETAIL_AUTO_LOW", 27.0), high = hz_env_double("HZ_DETAIL_AUTO_HIGH", 29.5);
+            const int hold = (int)hz_env_double("HZ_DETAIL_AUTO_HOLD", 6);
+            if (fps < low) { auto_good = 0; if (base + auto_extra < auto_max) auto_extra++; }
+            else if (fps >= high) { if (++auto_good >= hold && auto_extra > 0) { auto_extra--; auto_good = 0; } }
+            else auto_good = 0;
+        } else if (auto_max <= base) { auto_extra = 0; auto_good = 0; }
+        if (base + auto_extra > 20) auto_extra = 20 - base;
+        const int step = base + auto_extra;
+        const double lod = hz_env_double("HZ_DETAIL_LOD", -1), shadows = hz_env_double("HZ_DETAIL_SHADOWS", -1);
+        const double far_ = hz_env_double("HZ_DETAIL_FAR", -1), cull = hz_env_double("HZ_DETAIL_CULL", -1);
+        uint64_t sig = (uint64_t)step;
+        { float v[4] = { (float)lod, (float)shadows, (float)far_, (float)cull };
+          for (int i = 0; i < 4; ++i) { uint32_t b; memcpy(&b, &v[i], 4); sig = sig * 0x100000001B3ull ^ b; } }
+        if (sig != applied_sig) {
             memcpy(t, disc, sizeof disc);
             for (int i = 0; i < step; ++i) memcpy(t + i * ENT, disc + step * ENT, ENT);
-            float f0, f2, f3; uint32_t w1;
-            const uint8_t *s = disc + step * ENT;
-            uint32_t b0 = (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3];
-            uint32_t b2 = (uint32_t)s[8] << 24 | (uint32_t)s[9] << 16 | (uint32_t)s[10] << 8 | s[11];
-            uint32_t b3 = (uint32_t)s[12] << 24 | (uint32_t)s[13] << 16 | (uint32_t)s[14] << 8 | s[15];
-            w1 = (uint32_t)s[4] << 24 | (uint32_t)s[5] << 16 | (uint32_t)s[6] << 8 | s[7];
-            memcpy(&f0, &b0, 4); memcpy(&f2, &b2, 4); memcpy(&f3, &b3, 4);
-            if (step)
-                fprintf(stderr, "[hz] detail floor: steps 0..%d now step %d (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
-                        step - 1, step, f0, w1, f2, f3);
+            for (int i = 0; i < 21; ++i) {
+                uint8_t *e = t + i * ENT;
+                if (lod > 0 && hz_bef_get(e) > (float)lod) hz_bef_put(e, (float)lod);
+                if (shadows >= 0 && hz_be32_get(e + 4) > (uint32_t)shadows) hz_be32_put(e + 4, (uint32_t)shadows);
+                if (far_ > 0 && hz_bef_get(e + 8) > (float)far_) hz_bef_put(e + 8, (float)far_);
+                if (cull >= 0 && hz_bef_get(e + 12) < (float)cull) hz_bef_put(e + 12, (float)cull);
+            }
+            const uint8_t *s0 = t + step * ENT;
+            if (step || lod > 0 || shadows >= 0 || far_ > 0 || cull >= 0)
+                fprintf(stderr, "[hz] detail: step %d (HZ_DETAIL_STEP %d + auto %d; %.1f pictures/s): LOD radius x%.2f, count %u, far %.0f, size cull %.2f\n",
+                        step, base, auto_extra, fps, hz_bef_get(s0), (unsigned)hz_be32_get(s0 + 4), hz_bef_get(s0 + 8), hz_bef_get(s0 + 12));
             else
                 fprintf(stderr, "[hz] detail floor off: the disc's table (HZ_DETAIL_STEP)\n");
-            applied = step;
+            applied_sig = sig;
         }
     }
     {
@@ -184,8 +264,8 @@ static void hz_detail_patch(void)
     }
 }
 /* Pictures handed to the screen: counted by the wrap of libnx's nwindowQueueBuffer, which the
- * Vulkan driver's swapchain calls once per present (linked with --wrap=nwindowQueueBuffer). */
-static uint64_t hz_presents;
+ * Vulkan driver's swapchain calls once per present (linked with --wrap=nwindowQueueBuffer).
+ * hz_presents is declared above hz_detail_patch. */
 Result __real_nwindowQueueBuffer(NWindow *nw, s32 slot, const NvMultiFence *fence);
 Result __wrap_nwindowQueueBuffer(NWindow *nw, s32 slot, const NvMultiFence *fence)
 {
@@ -748,6 +828,7 @@ int __wrap_main(int argc, char **argv)
     /* any controller id: no REPORT fired in runs 14-23 (hz-0.18 .. hz-0.24) with only player 1 +
      * handheld read here, while the game's SDL input layer sets the controllers up its own way */
     padInitializeAny(&pad);
+    hz_menu_start();   /* the in-game graphics menu: L+R+ZL+ZR (hz_menu.c) */
     {   /* HZ_PROFILE_AT=120,300: a REPORT and a 20 s profile at those seconds, no buttons needed */
         const char *at = getenv("HZ_PROFILE_AT");
         while (at && *at && s_profile_at_count < 8) {
@@ -909,6 +990,9 @@ int __wrap_main(int argc, char **argv)
         hz_target_poll(HZ_APP "/logs", (uintptr_t)&__libnx_exception_handler);
         hz_game_step_patch();
         hz_detail_patch();
+#ifdef HZ_PGO_GEN
+        hz_pgo_tick(seconds);
+#endif
         if (!s_quiet && ++keep_tick % 20 == 0) {
             fflush(stdout); fflush(stderr);
             if (!s_writer_started) flush_logs();

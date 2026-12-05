@@ -144,14 +144,18 @@ void hz_process_barrier(void)
                     (double)armTicksToNs(t) / 1e6);
     }
 }
-/* A sampling profile of the whole process: every 1/rate s each thread is paused, its pc and lr
- * read, and resumed. Samples go to a file as 24-byte records {u32 thread, u32 0, u64 pc, u64 lr}
- * after a 32-byte header {"HZPROF1\0", u64 code_ref, u64 rate, u64 threads}; code_ref is the
- * run-time address of a known function, so switch/tools/hz_profile.py can turn addresses into names
- * with the saved ELF. Runs on the calling thread for `seconds`. Returns the sample count. */
+/* A sampling profile of the whole process: every 1/rate s each thread is paused, its pc, lr and the
+ * return addresses of its frame-pointer chain read (x29; the build keeps frame records), and resumed.
+ * Samples go to a file as 88-byte records {u32 thread, u32 depth, u64 pc, u64 lr, u64 ra[HZ_PROF_DEPTH]}
+ * after a 32-byte header {"HZPROF2\0", u64 code_ref, u64 rate, u64 threads}; code_ref is the run-time
+ * address of a known function, so the tools can turn addresses into names with the saved ELF. The walk
+ * stays inside the memory region holding the thread's sp (svcQueryMemory), each frame above the last.
+ * Runs on the calling thread for `seconds`. Returns the sample count. */
+#define HZ_PROF_DEPTH 8
 uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintptr_t code_ref)
 {
-    struct { uint32_t thread, zero; uint64_t pc, lr; } *samples;
+    struct { uint32_t thread, depth; uint64_t pc, lr, ra[HZ_PROF_DEPTH]; } *samples;
+    static uint64_t stack_lo[HZ_THREAD_SLOTS], stack_hi[HZ_THREAD_SLOTS];
     const uint32_t count = hz_thread_count < HZ_THREAD_SLOTS ? hz_thread_count : HZ_THREAD_SLOTS;
     const uint64_t capacity = (uint64_t)seconds * rate * (count ? count : 1);
     const uint64_t period = 1000000000ull / (rate ? rate : 100);
@@ -171,8 +175,29 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
             const Handle handle = hz_thread_handles[i];
             if (R_FAILED(svcSetThreadActivity(handle, ThreadActivity_Paused))) continue;
             if (R_SUCCEEDED(svcGetThreadContext3(&ctx, handle))) {
-                samples[used].thread = i; samples[used].zero = 0;
+                const uint64_t sp = ctx.sp;
+                uint64_t fp = ctx.fp, lo, hi;
+                uint32_t depth = 0;
+                if (sp < stack_lo[i] || sp >= stack_hi[i]) {
+                    MemoryInfo mi; u32 pi;
+                    stack_lo[i] = stack_hi[i] = 0;
+                    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, sp)) && (mi.perm & Perm_R)) {
+                        stack_lo[i] = mi.addr; stack_hi[i] = mi.addr + mi.size;
+                    }
+                }
+                lo = stack_lo[i]; hi = stack_hi[i];
+                samples[used].thread = i;
                 samples[used].pc = ctx.pc.x; samples[used].lr = ctx.lr;
+                if (fp < sp) fp = 0;
+                while (depth < HZ_PROF_DEPTH && fp && !(fp & 7) && fp >= lo && fp + 16 <= hi) {
+                    const uint64_t *rec = (const uint64_t *)(uintptr_t)fp;
+                    const uint64_t next = rec[0];
+                    samples[used].ra[depth++] = rec[1];
+                    if (next <= fp) break;
+                    fp = next;
+                }
+                samples[used].depth = depth;
+                for (uint32_t k = depth; k < HZ_PROF_DEPTH; ++k) samples[used].ra[k] = 0;
                 ++used;
             }
             svcSetThreadActivity(handle, ThreadActivity_Runnable);
@@ -202,7 +227,7 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
     }
     f = fopen(path, "wb");
     if (f) {
-        memcpy(&header[0], "HZPROF1", 8);
+        memcpy(&header[0], "HZPROF2", 8);
         header[1] = (uint64_t)code_ref; header[2] = rate; header[3] = count;
         fwrite(header, sizeof header, 1, f);
         fwrite(samples, sizeof *samples, used, f);

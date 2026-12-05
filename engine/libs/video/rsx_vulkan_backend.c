@@ -4312,7 +4312,7 @@ static int vk_create_swapchain(void)
                       /* (rsx5) game-side screenshots (tests only) read them back */
                       ((s_shot.req[0]
 #ifdef __SWITCH__
-                        || s_vk.processor_requested
+                        || 1   /* (lsfglive) frame generation may be switched on later */
 #endif
                        ) ? (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) : 0u),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -4369,7 +4369,7 @@ static VkResult vk_present_processed(const VkPresentInfoKHR* info)
 #ifdef __SWITCH__
     if (s_vk.present_processor) {
         const VkResult result = rsx_present_processor_present(s_vk.present_processor, info,
-            ++s_vk.present_processor_serial, !g_vk_overlay_active && !s_vk_holding);
+            ++s_vk.present_processor_serial, !g_vk_overlay_active && !s_vk_holding && !hz_menu_visible());
         /* A failed restore acquisition consumed the original waits. Rebuild the
          * connection instead of continuing with an incomplete history pair. */
         return result == VK_TIMEOUT || result == VK_NOT_READY ? VK_ERROR_OUT_OF_DATE_KHR : result;
@@ -4418,6 +4418,17 @@ static void vk_fif_advance(void);
 static volatile int s_fps_cap_dirty, s_present_dirty;
 static int vk_set_fps_cap(const char* v) { (void)v; s_fps_cap_dirty = 1; return 1; }
 static int vk_set_present(const char* v) { (void)v; s_present_dirty = 1; return 1; }
+#ifdef __SWITCH__
+/* (lsfglive) PS3RECOMP_LSFG, _MULTIPLIER, _FLOW, _QUALITY (live): the swapchain is made again at the next
+ * present, and with it the frame-generation processor (dropped and created as the settings now say). */
+static int vk_set_lsfg(const char* v)
+{
+    (void)v;
+    __atomic_store_n(&s_vk.processor_requested, rsx_present_processor_requested(), __ATOMIC_RELAXED);
+    s_present_dirty = 1;
+    return 1;
+}
+#endif
 static int vk_set_fullscreen(const char* v)
 {
     if (!s_vk.window) return 0;
@@ -10786,7 +10797,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
     want.textureCompressionBC = have.textureCompressionBC;
 #ifdef __SWITCH__
-    if (s_vk.processor_requested) {
+    {   /* (lsfglive) asked for whether or not frame generation is on now: PS3RECOMP_LSFG is live */
         want.shaderStorageImageExtendedFormats = have.shaderStorageImageExtendedFormats;
         s_vk.processor_formats = want.shaderStorageImageExtendedFormats != 0;
     }
@@ -10904,6 +10915,12 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (s_vk.windowed && s_vk.swapchain) {   /* [overlay] the live settings and the HUD / menu */
         ps3_setting_register("PS3RECOMP_FPS_CAP", vk_set_fps_cap);
         ps3_setting_register("PS3RECOMP_VK_PRESENT", vk_set_present);
+#ifdef __SWITCH__
+        ps3_setting_register("PS3RECOMP_LSFG", vk_set_lsfg);
+        ps3_setting_register("PS3RECOMP_LSFG_MULTIPLIER", vk_set_lsfg);
+        ps3_setting_register("PS3RECOMP_LSFG_FLOW", vk_set_lsfg);
+        ps3_setting_register("PS3RECOMP_LSFG_QUALITY", vk_set_lsfg);
+#endif
         ps3_setting_register("PS3RECOMP_VK_FULLSCREEN", vk_set_fullscreen);
         const vk_overlay_attach_info oi = {
             pvkGetInstanceProcAddr, s_vk.instance, s_vk.phys, s_vk.device, s_vk.queue_family, s_vk.queue,
