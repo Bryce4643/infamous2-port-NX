@@ -41,3 +41,19 @@ endif()
 EOF
 printf 'set(PACKAGE_VERSION "2.30.10")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n' > "$D/sdl2-cmake-switch2/sdl2-config-version.cmake"
 echo "== SDL2 2.30.10 headers: deps/sdl2-inc, CMake config deps/sdl2-cmake-switch2"
+# compiler-rt's profile runtime sources for PGO training builds (switch2/scripts/pgo_rt.sh), at the llvmorg tag of the
+# image's clang: the raw profile format is tied to the compiler version.
+V="$(/opt/llvm/bin/clang --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -1)"
+C="$D/compiler-rt-profile-$V"
+if [ ! -f "$C/lib/profile/InstrProfilingWriter.c" ]; then
+    u="https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-$V/compiler-rt"
+    mkdir -p "$C.part/include/profile" "$C.part/lib/profile"
+    for f in InstrProfData.inc instr_prof_interface.h MemProfData.inc MIBEntryDef.inc; do
+        wget -q -O "$C.part/include/profile/$f" "$u/include/profile/$f"
+    done
+    for f in InstrProfiling.c InstrProfiling.h InstrProfilingBuffer.c InstrProfilingInternal.c InstrProfilingInternal.h              InstrProfilingMerge.c InstrProfilingNameVar.c InstrProfilingPlatformLinux.c InstrProfilingPlatformOther.c              InstrProfilingPort.h InstrProfilingUtil.h InstrProfilingValue.c InstrProfilingVersionVar.c InstrProfilingWriter.c; do
+        wget -q -O "$C.part/lib/profile/$f" "$u/lib/profile/$f"
+    done
+    rm -rf "$C" && mv "$C.part" "$C"
+fi
+echo "== compiler-rt $V profile runtime source: deps/compiler-rt-profile-$V"

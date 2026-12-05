@@ -16,6 +16,7 @@
 #   compile  every object for aarch64 -> volume inf2-build-switch2                   (long)
 #   link     the Horizon layer + the port -> work/out-switch2/*.nro                  (minutes)
 #   probe    the hardware probe -> switch2/probe/inf2probe.nro                    (seconds)
+#   lsfg     frame generation (optional): lsfg-vk -> work/lsfg-sdk-switch2         (a minute)
 #   shell    a shell in the build image with the same mounts
 # JOBS (default 3) sets the compile job count: each lifted PPU unit takes several GB of RAM to compile.
 set -eu
@@ -30,13 +31,13 @@ esac
 command -v docker >/dev/null 2>&1 || PATH="$PATH:/c/Program Files/Docker/Docker/resources/bin"
 run() {   # run <script> [args...]
     local tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
-    docker run --rm "${tty[@]}" "${user[@]}" -e HOME=/tmp -e JOBS="$jobs" \
+    docker run --rm "${tty[@]}" "${user[@]}" -e HOME=/tmp -e JOBS="$jobs" -e SWITCH2_PGO="${SWITCH2_PGO:-}" \
         -v "$HOSTR:/src" -v inf2-port-switch2:/src/work/port-switch2 -v inf2-build-switch2:/src/work/build-switch2 \
         -w /src "$IMAGE" "$@"
 }
 step="${1:-all}"
 case "$step" in
-deps|glslang|lift|compile|link|probe) run bash "/src/switch2/scripts/$step.sh" "${@:2}" ;;
+deps|glslang|lift|compile|link|probe|lsfg) run bash "/src/switch2/scripts/$step.sh" "${@:2}" ;;
 shell) run bash ;;
 all)
     for s in deps glslang lift compile link; do run bash "/src/switch2/scripts/$s.sh"; done ;;
