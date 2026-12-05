@@ -182,14 +182,30 @@ struct FrameSlot {
   std::vector<std::unique_ptr<CopySlot>> copies;
 };
 
+// (lsfgq) The motion-estimation resolution and mode, read when frame generation connects (at start and
+// on a swapchain change): PS3RECOMP_LSFG_FLOW=25..100 (percent of the frame the motion is estimated at;
+// default kFlowScale's 25 -- higher follows fast motion such as explosions and camera turns better, and
+// costs GPU time), PS3RECOMP_LSFG_QUALITY=1 (the backend's quality mode instead of performance mode).
+static float LsfgFlowScale() {
+  const char* e = std::getenv("PS3RECOMP_LSFG_FLOW");
+  int percent = e && *e ? std::atoi(e) : int(kFlowScale * 100.0f + 0.5f);
+  if (percent < 25) percent = 25;
+  if (percent > 100) percent = 100;
+  return float(percent) / 100.0f;
+}
+static bool LsfgPerformanceMode() {
+  const char* e = std::getenv("PS3RECOMP_LSFG_QUALITY");
+  return !(e && e[0] == '1');
+}
+
 // The backend context for one connection, from Configure to Reset.
 class BackendConnection {
  public:
   BackendConnection(lsfgvk::backend::Instance& instance, VkDevice device, VkSwapchainKHR swapchain,
                     VkExtent2D extent, VkExtent2D hud_corner, unsigned output_multiplier)
       : swapchain_(swapchain), extent_(extent), hud_corner_(hud_corner), instance_(instance) {
-    context_ = &instance_.openLocalContext(extent.width, extent.height, false, 1.0f / kFlowScale,
-                                           true, output_multiplier - 1);
+    context_ = &instance_.openLocalContext(extent.width, extent.height, false, 1.0f / LsfgFlowScale(),
+                                           LsfgPerformanceMode(), output_multiplier - 1);
     const vk::Vulkan& vulkan_instance = instance_.vulkan();
     uint32_t image_count = 0;
     VkResult result =
@@ -525,9 +541,10 @@ bool LsfgProcessor::ConfigureConnection(const Description& description) {
 
   char line[192];
   std::snprintf(line, sizeof(line),
-                "[LSFG] enabled: %ux, motion %.0f%%, performance mode, %ux%u output, %u swapchain "
+                "[LSFG] enabled: %ux, motion %.0f%%, %s mode, %ux%u output, %u swapchain "
                 "images",
-                context_.options.output_multiplier, kFlowScale * 100.0f, description.swapchain_extent.width,
+                context_.options.output_multiplier, LsfgFlowScale() * 100.0f,
+                LsfgPerformanceMode() ? "performance" : "quality", description.swapchain_extent.width,
                 description.swapchain_extent.height,
                 unsigned(description.swapchain_images->size()));
   Log(line);

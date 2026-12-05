@@ -1,0 +1,587 @@
+diff --git a/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp b/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
+index eacb98e..8bdf6c2 100644
+--- a/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
++++ b/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
+@@ -11,8 +11,27 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <vulkan/vulkan_core.h>
++
++namespace vk {
++    class Vulkan;
++    class CommandBuffer;
++}
++
+ namespace lsfgvk::backend {
+ 
++    /// An application-owned Vulkan device the backend records and submits on (inFAMOUS 2 Switch
++    /// port). Nothing of it is destroyed by the backend; the caller serializes queue access.
++    struct BorrowedDevice {
++        VkInstance instance{VK_NULL_HANDLE};
++        VkPhysicalDevice physicalDevice{VK_NULL_HANDLE};
++        VkDevice device{VK_NULL_HANDLE};
++        uint32_t queueFamilyIndex{0};
++        VkQueue queue{VK_NULL_HANDLE};
++        PFN_vkGetInstanceProcAddr getInstanceProcAddr{nullptr};
++        std::optional<std::filesystem::path> pipelineCachePath;
++    };
++
+     class [[gnu::visibility("default")]] ContextImpl;
+     class [[gnu::visibility("default")]] InstanceImpl;
+ 
+@@ -121,6 +140,31 @@ namespace lsfgvk::backend {
+         ///
+         void closeContext(const Context& context);
+ 
++        /// create an instance on a borrowed device
++        Instance(
++            const BorrowedDevice& device,
++            const std::filesystem::path& shaderDllPath,
++            bool allowLowPrecision
++        );
++
++        /// open a context whose source and destination images are the backend's own, on the
++        /// borrowed device: the caller copies frames into sourceImage(fidx % 2), records the
++        /// passes with recordFrame and reads destinationImage(i). All images stay in
++        /// VK_IMAGE_LAYOUT_GENERAL between uses.
++        /// @param generated the number of frames generated between two real ones
++        Context& openLocalContext(
++            uint32_t width, uint32_t height,
++            bool hdr, float flow, bool perf,
++            size_t generated
++        );
++
++        /// the backend's Vulkan wrapper (on the borrowed device)
++        [[nodiscard]] const vk::Vulkan& vulkan() const;
++        [[nodiscard]] VkImage sourceImage(const Context& context, size_t index) const;
++        [[nodiscard]] VkImage destinationImage(const Context& context, size_t index) const;
++        /// record every pass for the next real frame into the caller's command buffer
++        void recordFrame(Context& context, const vk::CommandBuffer& cmdbuf);
++
+         // Non-copyable and non-movable
+         Instance(const Instance&) = delete;
+         Instance& operator=(const Instance&) = delete;
+diff --git a/lsfg-vk-backend/src/lsfgvk.cpp b/lsfg-vk-backend/src/lsfgvk.cpp
+index 2cb4dd1..09e1a12 100644
+--- a/lsfg-vk-backend/src/lsfgvk.cpp
++++ b/lsfg-vk-backend/src/lsfgvk.cpp
+@@ -66,6 +66,10 @@ namespace lsfgvk::backend {
+         InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
+             const std::filesystem::path& shaderDllPath,
+             bool allowLowPrecision);
++        /// create an instance on a borrowed device
++        InstanceImpl(const BorrowedDevice& device,
++            const std::filesystem::path& shaderDllPath,
++            bool allowLowPrecision);
+ 
+         /// get the Vulkan instance
+         /// @return the Vulkan instance
+@@ -101,17 +105,34 @@ namespace lsfgvk::backend {
+         ContextImpl(const InstanceImpl& instance,
+             std::pair<int, int> sourceFds, const std::vector<int>& destFds, int syncFd,
+             VkExtent2D extent, bool hdr, float flow, bool perf);
++        /// create a context with images of its own (see Instance::openLocalContext)
++        ContextImpl(const InstanceImpl& instance,
++            VkExtent2D extent, bool hdr, float flow, bool perf, size_t generated);
+ 
+         /// schedule frames
+         /// (see lsfg-vk documentation)
+         void scheduleFrames();
++        /// record every pass for the next real frame (local contexts)
++        void recordFrame(const vk::CommandBuffer& cmdbuf);
++
++        [[nodiscard]] VkImage sourceImage(size_t index) const {
++            return (index % 2 == 0 ? this->sourceImages.first : this->sourceImages.second).handle();
++        }
++        [[nodiscard]] VkImage destinationImage(size_t index) const {
++            return this->destImages.at(index).handle();
++        }
+     private:
++        ContextImpl(const InstanceImpl& instance,
++            std::pair<vk::Image, vk::Image> sources, std::vector<vk::Image> dests,
++            std::optional<vk::TimelineSemaphore> sync, std::optional<vk::TimelineSemaphore> prepass,
++            VkExtent2D extent, bool hdr, float flow, bool perf, bool local);
++
+         std::pair<vk::Image, vk::Image> sourceImages;
+         std::vector<vk::Image> destImages;
+         vk::Image blackImage;
+ 
+-        vk::TimelineSemaphore syncSemaphore; // imported
+-        vk::TimelineSemaphore prepassSemaphore;
++        std::optional<vk::TimelineSemaphore> syncSemaphore; // imported (not in local contexts)
++        std::optional<vk::TimelineSemaphore> prepassSemaphore;
+         size_t idx{1};
+         size_t fidx{0}; // real frame index
+ 
+@@ -261,6 +282,72 @@ namespace {
+ #endif
+ }
+ 
++namespace {
++    /// borrow the application's device
++    vk::Vulkan borrowVulkan(const BorrowedDevice& device) {
++        try {
++            if (!device.instance || !device.physicalDevice || !device.device || !device.queue
++                    || !device.getInstanceProcAddr)
++                throw ls::vulkan_error("incomplete borrowed device");
++            const auto fi = vk::initVulkanInstanceFuncs(device.instance,
++                device.getInstanceProcAddr, false);
++            const auto fd = vk::initVulkanDeviceFuncs(fi, device.device, true);
++            return{
++                device.instance, device.device, device.physicalDevice,
++                fi, fd,
++                device.queueFamilyIndex, device.queue,
++                device.pipelineCachePath
++            };
++        } catch (const std::exception& e) {
++            throw backend::error("Unable to borrow the Vulkan device", e);
++        }
++    }
++}
++
++InstanceImpl::InstanceImpl(const BorrowedDevice& device,
++            const std::filesystem::path& shaderDllPath,
++            bool allowLowPrecision)
++        : vk(borrowVulkan(device)),
++        shaders(createShaderRegistry(this->vk, shaderDllPath,
++            allowLowPrecision && vk.supportsFP16())) {
++    vk.persistPipelineCache(); // will silently fail
++}
++
++Instance::Instance(
++        const BorrowedDevice& device,
++        const std::filesystem::path& shaderDllPath,
++        bool allowLowPrecision) {
++    this->m_impl = std::make_unique<InstanceImpl>(device, shaderDllPath, allowLowPrecision);
++}
++
++Context& Instance::openLocalContext(uint32_t width, uint32_t height,
++        bool hdr, float flow, bool perf, size_t generated) {
++    const VkExtent2D extent{ width, height };
++    return *this->m_contexts.emplace_back(std::make_unique<ContextImpl>(*this->m_impl,
++        extent, hdr, flow, perf, generated
++    )).get();
++}
++
++const vk::Vulkan& Instance::vulkan() const {
++    return this->m_impl->getVulkan();
++}
++
++VkImage Instance::sourceImage(const Context& context, size_t index) const { // NOLINT (static)
++    return context.sourceImage(index);
++}
++
++VkImage Instance::destinationImage(const Context& context, size_t index) const { // NOLINT (static)
++    return context.destinationImage(index);
++}
++
++void Instance::recordFrame(Context& context, const vk::CommandBuffer& cmdbuf) { // NOLINT (static)
++    try {
++        context.recordFrame(cmdbuf);
++    } catch (const std::exception& e) {
++        throw backend::error("Unable to record frame", e);
++    }
++}
++
+ InstanceImpl::InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
+             const std::filesystem::path& shaderDllPath,
+             bool allowLowPrecision)
+@@ -316,6 +403,32 @@ namespace {
+             throw backend::error("Unable to import destination images", e);
+         }
+     }
++    /// create local source images (copied into and out of by the caller)
++    std::pair<vk::Image, vk::Image> createLocalSources(const vk::Vulkan& vk,
++            VkExtent2D extent, VkFormat format) {
++        const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
++            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        try {
++            return { vk::Image(vk, extent, format, usage), vk::Image(vk, extent, format, usage) };
++        } catch (const std::exception& e) {
++            throw backend::error("Unable to create source images", e);
++        }
++    }
++    /// create local destination images (copied out of by the caller)
++    std::vector<vk::Image> createLocalDests(const vk::Vulkan& vk,
++            VkExtent2D extent, VkFormat format, size_t count) {
++        const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
++            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        try {
++            std::vector<vk::Image> destImages;
++            destImages.reserve(count);
++            for (size_t i = 0; i < count; ++i)
++                destImages.emplace_back(vk, extent, format, usage);
++            return destImages;
++        } catch (const std::exception& e) {
++            throw backend::error("Unable to create destination images", e);
++        }
++    }
+     /// create a black image
+     vk::Image createBlackImage(const vk::Vulkan& vk) {
+         try {
+@@ -401,16 +514,40 @@ namespace {
+ ContextImpl::ContextImpl(const InstanceImpl& instance,
+             std::pair<int, int> sourceFds, const std::vector<int>& destFds, int syncFd,
+             VkExtent2D extent, bool hdr, float flow, bool perf) :
+-        sourceImages(importImages(instance.getVulkan(), sourceFds,
+-            extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM)),
+-        destImages(importImages(instance.getVulkan(), destFds,
+-            extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM)),
++        ContextImpl(instance,
++            importImages(instance.getVulkan(), sourceFds,
++                extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM),
++            importImages(instance.getVulkan(), destFds,
++                extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM),
++            importTimelineSemaphore(instance.getVulkan(), syncFd),
++            createPrepassSemaphore(instance.getVulkan()),
++            extent, hdr, flow, perf, false) {
++}
++
++ContextImpl::ContextImpl(const InstanceImpl& instance,
++            VkExtent2D extent, bool hdr, float flow, bool perf, size_t generated) :
++        ContextImpl(instance,
++            createLocalSources(instance.getVulkan(),
++                extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM),
++            createLocalDests(instance.getVulkan(),
++                extent, hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
++                generated),
++            std::nullopt, std::nullopt,
++            extent, hdr, flow, perf, true) {
++}
++
++ContextImpl::ContextImpl(const InstanceImpl& instance,
++            std::pair<vk::Image, vk::Image> sources, std::vector<vk::Image> dests,
++            std::optional<vk::TimelineSemaphore> sync, std::optional<vk::TimelineSemaphore> prepass,
++            VkExtent2D extent, bool hdr, float flow, bool perf, bool local) :
++        sourceImages(std::move(sources)),
++        destImages(std::move(dests)),
+         blackImage(createBlackImage(instance.getVulkan())),
+-        syncSemaphore(importTimelineSemaphore(instance.getVulkan(), syncFd)),
+-        prepassSemaphore(createPrepassSemaphore(instance.getVulkan())),
+-        cmdbufs(createCommandBuffers(instance.getVulkan(), destFds.size() + 1)),
++        syncSemaphore(std::move(sync)),
++        prepassSemaphore(std::move(prepass)),
++        cmdbufs(createCommandBuffers(instance.getVulkan(), local ? 0 : this->destImages.size() + 1)),
+         cmdbufFence(instance.getVulkan()),
+-        ctx(createCtx(instance, extent, hdr, flow, perf, destFds.size())),
++        ctx(createCtx(instance, extent, hdr, flow, perf, this->destImages.size())),
+         mipmaps(ctx, sourceImages),
+         alpha0{
+             Alpha0(ctx, mipmaps.getImages().at(0)),
+@@ -504,6 +641,12 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+     // initialize all images
+     std::vector<VkImage> images{};
+     images.push_back(this->blackImage.handle());
++    if (local) { // the backend's own source and destination images start in GENERAL as well
++        images.push_back(this->sourceImages.first.handle());
++        images.push_back(this->sourceImages.second.handle());
++        for (const auto& image : this->destImages)
++            images.push_back(image.handle());
++    }
+     mipmaps.prepare(images);
+     for (size_t i = 0; i < 7; ++i) {
+         alpha0.at(i).prepare(images);
+@@ -592,8 +735,8 @@ void Context::scheduleFrames() {
+ 
+     cmdbuf.end(ctx.vk);
+     cmdbuf.submit(this->ctx.vk,
+-        {}, this->syncSemaphore.handle(), this->idx,
+-        {}, this->prepassSemaphore.handle(), this->idx
++        {}, this->syncSemaphore->handle(), this->idx,
++        {}, this->prepassSemaphore->handle(), this->idx
+     );
+ 
+     this->idx++;
+@@ -616,8 +759,8 @@ void Context::scheduleFrames() {
+ 
+         cmdbuf.end(ctx.vk);
+         cmdbuf.submit(this->ctx.vk,
+-            {}, this->prepassSemaphore.handle(), this->idx - 1,
+-            {}, this->syncSemaphore.handle(), this->idx + i,
++            {}, this->prepassSemaphore->handle(), this->idx - 1,
++            {}, this->syncSemaphore->handle(), this->idx + i,
+             i == this->destImages.size() - 1 ? this->cmdbufFence.handle() : VK_NULL_HANDLE
+         );
+     }
+@@ -626,6 +769,42 @@ void Context::scheduleFrames() {
+     this->fidx++;
+ }
+ 
++void Context::recordFrame(const vk::CommandBuffer& cmdbuf) {
++    if (this->syncSemaphore)
++        throw backend::error("recordFrame on a context with imported images");
++
++    // the caller's copy into the source image (transfer) is complete before the first pass
++    cmdbuf.insertMemoryBarrier(ctx.vk);
++
++    this->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
++    for (size_t i = 0; i < 7; ++i) {
++        this->alpha0.at(6 - i).render(ctx.vk, cmdbuf);
++        this->alpha1.at(6 - i).render(ctx.vk, cmdbuf, this->fidx);
++    }
++    this->beta0.render(ctx.vk, cmdbuf, this->fidx);
++    this->beta1.render(ctx.vk, cmdbuf);
++
++    // the pre-pass (a separate submission in the layer) is complete before the main passes
++    cmdbuf.insertMemoryBarrier(ctx.vk);
++
++    for (size_t i = 0; i < this->destImages.size(); i++) {
++        const auto& pass = this->passes.at(i);
++        for (size_t j = 0; j < 7; j++) {
++            pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
++            pass.gamma1.at(j).render(ctx.vk, cmdbuf);
++
++            if (j < 4) continue;
++            pass.delta0.at(j - 4).render(ctx.vk, cmdbuf, this->fidx);
++            pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
++        }
++        pass.generate->render(ctx.vk, cmdbuf, this->fidx);
++    }
++
++    // the generated images are complete before the caller copies them out
++    cmdbuf.insertMemoryBarrier(ctx.vk);
++    this->fidx++;
++}
++
+ void Instance::closeContext(const Context& context) {
+     auto it = std::ranges::find_if(this->m_contexts,
+         [context = &context](const std::unique_ptr<ContextImpl>& ctx) {
+diff --git a/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp b/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
+index 0129238..603e175 100644
+--- a/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
++++ b/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
+@@ -96,6 +96,11 @@ namespace vk {
+         /// @param vk the vulkan instance
+         /// @throws ls::vulkan_error on failure
+         void submit(const vk::Vulkan& vk) const;
++
++        /// a full memory barrier: every earlier write visible to every later access
++        void insertMemoryBarrier(const vk::Vulkan& vk) const;
++
++        [[nodiscard]] VkCommandBuffer handle() const { return *this->commandBuffer; }
+     private:
+         ls::owned_ptr<VkCommandBuffer> commandBuffer;
+     };
+diff --git a/lsfg-vk-common/include/lsfg-vk-common/vulkan/vulkan.hpp b/lsfg-vk-common/include/lsfg-vk-common/vulkan/vulkan.hpp
+index 18fe083..0e7f447 100644
+--- a/lsfg-vk-common/include/lsfg-vk-common/vulkan/vulkan.hpp
++++ b/lsfg-vk-common/include/lsfg-vk-common/vulkan/vulkan.hpp
+@@ -185,6 +185,16 @@ namespace vk {
+         /// @param validTypes bitset of valid memory types
+         /// @param hostVisibility whether the memory should be host visible
+         /// @return the memory type index
++        /// borrow an application-owned instance, device and queue (nothing of them is destroyed)
++        /// @param queueFamily the family of the queue
++        /// @param queue the queue every submission goes to
++        Vulkan(VkInstance instance, VkDevice device,
++            VkPhysicalDevice physdev,
++            VulkanInstanceFuncs instanceFuncs,
++            VulkanDeviceFuncs deviceFuncs,
++            uint32_t queueFamily, VkQueue queue,
++            const std::optional<std::filesystem::path>& cachefile = std::nullopt);
++
+         [[nodiscard]] std::optional<uint32_t> findMemoryTypeIndex(
+             std::bitset<32> validTypes, bool hostVisibility) const;
+ 
+diff --git a/lsfg-vk-common/src/vulkan/command_buffer.cpp b/lsfg-vk-common/src/vulkan/command_buffer.cpp
+index cac4732..003e09b 100644
+--- a/lsfg-vk-common/src/vulkan/command_buffer.cpp
++++ b/lsfg-vk-common/src/vulkan/command_buffer.cpp
+@@ -68,7 +68,7 @@ void CommandBuffer::begin(const vk::Vulkan& vk) const {
+ void CommandBuffer::insertBarriers(const vk::Vulkan& vk,
+         const std::vector<vk::Barrier>& barriers) const {
+     vk.df().CmdPipelineBarrier(*this->commandBuffer,
+-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         0,
+         0, VK_NULL_HANDLE,
+         0, VK_NULL_HANDLE,
+@@ -107,7 +107,7 @@ void CommandBuffer::blitImage(const vk::Vulkan& vk,
+         std::pair<VkImage, VkImage> images, VkExtent2D extent,
+         const std::vector<vk::Barrier>& postBarriers) const {
+     vk.df().CmdPipelineBarrier(*this->commandBuffer,
+-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+         0,
+         0, VK_NULL_HANDLE,
+         0, VK_NULL_HANDLE,
+@@ -142,7 +142,7 @@ void CommandBuffer::blitImage(const vk::Vulkan& vk,
+     );
+ 
+     vk.df().CmdPipelineBarrier(*this->commandBuffer,
+-        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         0,
+         0, VK_NULL_HANDLE,
+         0, VK_NULL_HANDLE,
+@@ -168,7 +168,7 @@ void CommandBuffer::copyBufferToImage(const vk::Vulkan& vk,
+         }
+     };
+     vk.df().CmdPipelineBarrier(*this->commandBuffer,
+-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+         0,
+         0, VK_NULL_HANDLE,
+         0, VK_NULL_HANDLE,
+@@ -193,6 +193,21 @@ void CommandBuffer::copyBufferToImage(const vk::Vulkan& vk,
+     );
+ }
+ 
++void CommandBuffer::insertMemoryBarrier(const vk::Vulkan& vk) const {
++    const VkMemoryBarrier barrier{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT
++    };
++    vk.df().CmdPipelineBarrier(*this->commandBuffer,
++        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        0,
++        1, &barrier,
++        0, VK_NULL_HANDLE,
++        0, VK_NULL_HANDLE
++    );
++}
++
+ void CommandBuffer::end(const vk::Vulkan& vk) const {
+     auto res = vk.df().EndCommandBuffer(*this->commandBuffer);
+     if (res != VK_SUCCESS)
+diff --git a/lsfg-vk-common/src/vulkan/vulkan.cpp b/lsfg-vk-common/src/vulkan/vulkan.cpp
+index 092b874..916ada6 100644
+--- a/lsfg-vk-common/src/vulkan/vulkan.cpp
++++ b/lsfg-vk-common/src/vulkan/vulkan.cpp
+@@ -15,7 +15,9 @@
+ #include <string>
+ #include <vector>
+ 
++#ifndef __SWITCH__
+ #include <dlfcn.h>
++#endif
+ #include <vulkan/vk_layer.h>
+ #include <vulkan/vulkan_core.h>
+ 
+@@ -24,6 +26,9 @@ using namespace vk;
+ namespace {
+     /// load libvulkan.so.1 and return its handle
+     void* get_vulkan_handle() {
++#ifdef __SWITCH__
++        throw ls::vulkan_error("no Vulkan loader on Horizon: borrow the application's device");
++#else
+         static void* handle{nullptr}; // NOLINT (const correctness)
+         if (handle) return handle;
+ 
+@@ -33,6 +38,7 @@ namespace {
+             throw ls::vulkan_error("failed to load libvulkan.so.1");
+ 
+         return handle;
++#endif
+     }
+ 
+     /// get the main proc addr function
+@@ -40,8 +46,12 @@ namespace {
+         static PFN_vkGetInstanceProcAddr mpa{nullptr};
+         if (mpa) return mpa;
+ 
++#ifdef __SWITCH__
++        mpa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(get_vulkan_handle());
++#else
+         mpa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+             dlsym(get_vulkan_handle(), "vkGetInstanceProcAddr"));
++#endif
+         if (!mpa)
+             throw ls::vulkan_error("failed to get vkGetInstanceProcAddr symbol");
+ 
+@@ -50,6 +60,16 @@ namespace {
+ }
+ 
+ namespace {
++    /// a Vulkan 1.1 instance function: a borrowed 1.0 instance (the inFAMOUS 2 Switch port's) exposes
++    /// it only under its KHR name, if at all; the borrowed-device path does not call either
++    template<typename T>
++    T ipa_opt(PFN_vkGetInstanceProcAddr mpa, VkInstance instance, const char* name) {
++        auto func = reinterpret_cast<T>(mpa(instance, name));
++        if (!func)
++            func = reinterpret_cast<T>(mpa(instance, (std::string(name) + "KHR").c_str()));
++        return func;
++    }
++
+     template<typename T>
+     T ipa(PFN_vkGetInstanceProcAddr mpa, VkInstance instance, const char* name) {
+         T func = reinterpret_cast<T>(
+@@ -158,6 +178,11 @@ namespace {
+         return func;
+     }
+ 
++    template<typename T>
++    T dpa_opt(const VulkanInstanceFuncs& funcs, VkDevice device, const char* name) {
++        return reinterpret_cast<T>(funcs.GetDeviceProcAddr(device, name));
++    }
++
+     /// create a logical device
+     ls::owned_ptr<VkDevice> createLogicalDevice(const VulkanInstanceFuncs& fi,
+             VkPhysicalDevice physdev, uint32_t cfi, bool fp16) {
+@@ -293,13 +318,13 @@ VulkanInstanceFuncs vk::initVulkanInstanceFuncs(VkInstance i, PFN_vkGetInstanceP
+             "vkEnumeratePhysicalDevices"),
+         .EnumerateDeviceExtensionProperties = ipa<PFN_vkEnumerateDeviceExtensionProperties>(mpa, i,
+             "vkEnumerateDeviceExtensionProperties"),
+-        .GetPhysicalDeviceProperties2 = ipa<PFN_vkGetPhysicalDeviceProperties2>(mpa, i,
++        .GetPhysicalDeviceProperties2 = ipa_opt<PFN_vkGetPhysicalDeviceProperties2>(mpa, i,
+             "vkGetPhysicalDeviceProperties2"),
+         .GetPhysicalDeviceQueueFamilyProperties =
+             ipa<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(mpa, i,
+                 "vkGetPhysicalDeviceQueueFamilyProperties"),
+         .GetPhysicalDeviceFeatures2 = graphical ?
+-            nullptr : ipa<PFN_vkGetPhysicalDeviceFeatures2>(mpa, i, "vkGetPhysicalDeviceFeatures2"),
++            nullptr : ipa_opt<PFN_vkGetPhysicalDeviceFeatures2>(mpa, i, "vkGetPhysicalDeviceFeatures2"),
+         .GetPhysicalDeviceMemoryProperties = ipa<PFN_vkGetPhysicalDeviceMemoryProperties>(mpa, i,
+             "vkGetPhysicalDeviceMemoryProperties"),
+         .CreateDevice = ipa<PFN_vkCreateDevice>(mpa, i, "vkCreateDevice"),
+@@ -376,11 +401,11 @@ VulkanDeviceFuncs vk::initVulkanDeviceFuncs(const VulkanInstanceFuncs& f, VkDevi
+         .CreateComputePipelines = dpa<PFN_vkCreateComputePipelines>(f, d, "vkCreateComputePipelines"),
+         .DestroyPipeline = dpa<PFN_vkDestroyPipeline>(f, d, "vkDestroyPipeline"),
+ 
+-        .SignalSemaphoreKHR = dpa<PFN_vkSignalSemaphoreKHR>(f, d, "vkSignalSemaphoreKHR"),
+-        .WaitSemaphoresKHR = dpa<PFN_vkWaitSemaphoresKHR>(f, d, "vkWaitSemaphoresKHR"),
+-        .GetMemoryFdKHR = dpa<PFN_vkGetMemoryFdKHR>(f, d, "vkGetMemoryFdKHR"),
+-        .ImportSemaphoreFdKHR = dpa<PFN_vkImportSemaphoreFdKHR>(f, d, "vkImportSemaphoreFdKHR"),
+-        .GetSemaphoreFdKHR = dpa<PFN_vkGetSemaphoreFdKHR>(f, d, "vkGetSemaphoreFdKHR"),
++        .SignalSemaphoreKHR = dpa_opt<PFN_vkSignalSemaphoreKHR>(f, d, "vkSignalSemaphoreKHR"),
++        .WaitSemaphoresKHR = dpa_opt<PFN_vkWaitSemaphoresKHR>(f, d, "vkWaitSemaphoresKHR"),
++        .GetMemoryFdKHR = dpa_opt<PFN_vkGetMemoryFdKHR>(f, d, "vkGetMemoryFdKHR"),
++        .ImportSemaphoreFdKHR = dpa_opt<PFN_vkImportSemaphoreFdKHR>(f, d, "vkImportSemaphoreFdKHR"),
++        .GetSemaphoreFdKHR = dpa_opt<PFN_vkGetSemaphoreFdKHR>(f, d, "vkGetSemaphoreFdKHR"),
+ 
+         .CreateSwapchainKHR = graphical ?
+             dpa<PFN_vkCreateSwapchainKHR>(f, d, "vkCreateSwapchainKHR") : nullptr,
+@@ -465,6 +490,31 @@ Vulkan::Vulkan(VkInstance instance, VkDevice device,
+     cachefile(cachefile) {
+ }
+ 
++Vulkan::Vulkan(VkInstance instance, VkDevice device,
++        VkPhysicalDevice physdev,
++        VulkanInstanceFuncs instanceFuncs,
++        VulkanDeviceFuncs deviceFuncs,
++        uint32_t queueFamily, VkQueue queue,
++        const std::optional<std::filesystem::path>& cachefile) :
++    instance(new VkInstance(instance)),
++    instance_funcs(instanceFuncs),
++    phys_dev(physdev),
++    queueFamilyIdx(queueFamily),
++    fp16(false),
++    device(new VkDevice(device)),
++    setLoaderData(std::nullopt),
++    device_funcs(deviceFuncs),
++    computeQueue(queue),
++    cmdPool(createCommandPool(this->device_funcs,
++        *this->device,
++        this->queueFamilyIdx
++    )),
++    pipelineCache(createPipelineCache(this->device_funcs,
++        *this->device, cachefile
++    )),
++    cachefile(cachefile) {
++}
++
+ std::optional<uint32_t> Vulkan::findMemoryTypeIndex(
+         std::bitset<32> validTypes, bool hostVisibility) const {
+     const VkMemoryPropertyFlags desiredProps = hostVisibility ?
