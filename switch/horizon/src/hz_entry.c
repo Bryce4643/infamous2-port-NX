@@ -219,6 +219,7 @@ static void flush_logs(void)
 #include <switch2/memory/heap.h>
 #include "hz2_heap.h"
 #include "hz2_clocks.h"
+#include <ps3emu/ps3_settings.h>
 static void live_status(void)
 {
     char text[1024];
@@ -251,7 +252,13 @@ static void live_commands(void)
         if (!*line || *line == '#') continue;
         char *eq = strchr(line, '=');
         if (eq && !strncmp(line, "mark=", 5)) { fprintf(stderr, "[mark] %s\n", eq + 1); continue; }
-        if (eq) { *eq = 0; setenv(line, eq + 1, 1); fprintf(stderr, "[cmd] %s=%s set\n", line, eq + 1); continue; }
+        if (eq) {   /* the menu's live setter where the engine registered one (ps3_settings.h), else just the variable */
+            *eq = 0;
+            const int live = ps3_setting_applier(line) ? ps3_setting_apply(line, eq + 1) : (setenv(line, eq + 1, 1), 0);
+            fprintf(stderr, "[cmd] %s=%s set (%s)\n", line, eq + 1,
+                    live ? "applied now" : "for whatever reads it next; some settings only at start");
+            continue;
+        }
         fprintf(stderr, "[cmd] %s: not understood (KEY=VALUE or mark=TEXT)\n", line);
     }
     fflush(stderr);

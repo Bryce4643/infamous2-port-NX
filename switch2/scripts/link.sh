@@ -24,7 +24,7 @@ for src in "$S"/horizon/src/*.c "$S2"/horizon2/*.c; do
     "$CC" -c -O2 -g -std=gnu17 -Wall -Wextra -mcpu=cortex-a78c+crypto -mtp=soft -fPIE \
         -ffunction-sections -D__SWITCH__ -D__SWITCH2__ -isystem "$S/horizon/include" -isystem $DKP/libounce/include \
         -isystem $DKP/portlibs/switch2/include -isystem $DKP/portlibs/switch/include -I "$S2/horizon2" \
-        -I "$E/libs/video" -I "$E/runtime/spu" -I "$E/runtime/ppu" \
+        -I "$E/libs/video" -I "$E/runtime/spu" -I "$E/runtime/ppu" -I "$E/include" \
         -o "$obj" "$src" 2> "$obj.log" || { cat "$obj.log"; echo "== FAILED: $src"; exit 1; }
     objs="$objs $obj"
 done
