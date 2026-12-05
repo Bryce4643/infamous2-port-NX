@@ -1,3 +1,5 @@
+<p align="center"><img src="../docs/switch2/banner.jpg" alt="inFAMOUS 2 for Nintendo Switch 2" width="100%"></p>
+
 # inFAMOUS 2 on the Nintendo Switch 2 (kaiHEN homebrew)
 
 Your own PS3 copy of inFAMOUS 2, recompiled into a native Switch 2 homebrew program (`.nro`) that runs under
@@ -62,8 +64,9 @@ With the card in your PC's reader (or any folder you then copy to the card's roo
 switch2/scripts/sdcard.sh <card root, e.g. F:> --game <your NPUA80638 folder> --rpcs3 <RPCS3's folder>
 ```
 
-This creates `switch/infamous2-port/` on the card with the program, your EBOOT, `env.txt` (the settings) and the
-game data (about 18 GB). It never deletes or overwrites game data already there. After a new build, update only the
+This puts the NROs straight into the card's `switch/` folder and creates `switch/infamous2-port/` with your EBOOT,
+`env.txt` (the settings), `logs/` and the game data (about 18 GB). The program always finds that folder by its
+fixed path, so the NROs work from `switch/` or from a folder inside it. It never deletes or overwrites game data already there. After a new build, update only the
 program with `switch2/scripts/sdcard.sh <card root> --program-only`, or copy the NRO over FTP.
 
 ## Play
@@ -102,7 +105,7 @@ SWITCH2_PGO=gen switch2/build.sh compile && SWITCH2_PGO=gen switch2/build.sh lin
 #    -> work/out-switch2/Infamous2Recomp-pgo.nro, shown as "inFAMOUS 2 port (PGO training)"
 ```
 
-2. Copy `Infamous2Recomp-pgo.nro` into `switch/infamous2-port/` on the card, next to the other NROs.
+2. Copy `Infamous2Recomp-pgo.nro` into the card's `switch/` folder, next to the other NROs.
 3. Launch **inFAMOUS 2 port (PGO training)** and play for 20 to 30 minutes in the places that are slow: the busy
    city, fights, climbing, powers. The counters are written to `switch/infamous2-port/logs/pgo.profraw` every 60
    seconds, so the last minute before you quit may be missing. That is fine.

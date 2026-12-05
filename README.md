@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/switch2/banner.jpg" alt="inFAMOUS 2 for Nintendo Switch 2" width="100%"></p>
+
 <div align="center">
 
 # ⚡ inFAMOUS 2 port NX: Nintendo Switch

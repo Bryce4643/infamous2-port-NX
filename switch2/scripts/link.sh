@@ -91,7 +91,7 @@ VERSION="$(sed -n 's/^#define HZ_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_b
 nro() {   # nro <file name> <title>
     $DKP/tools/bin/nacptool --create "$2" "ps3recomp / Horizon layer (Switch 2)" "$VERSION$V" "$B/$1.nacp" \
         && $DKP/tools/bin/elf2nro "$B/Infamous2Recomp.elf" "$OUT/$1.nro" \
-            --nacp="$B/$1.nacp" --icon=$DKP/libounce/default_icon.jpg || exit 1
+            --nacp="$B/$1.nacp" --icon="$R/switch2/icon.jpg" || exit 1
 }
 nro "Infamous2Recomp$V" "$TITLE"
 nro "Infamous2Recomp$V-quiet" "$TITLE (no logs)"
