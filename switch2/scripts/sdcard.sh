@@ -4,7 +4,7 @@
 # in the layout the PC port's setup uses for it: the game as the disc, Sony's 01.03 update on dev_hdd0.
 #   Infamous2Recomp.nro, Infamous2Recomp-quiet.nro    the program (work/out-switch2)
 #   EBOOT.elf                                         the decrypted 01.03 EBOOT (eboot/EBOOT_upd104.elf)
-#   env.txt                                           settings (switch/env.txt.example; an existing one is kept)
+#   env.txt                                           settings (switch/env.txt.example + switch2/env-switch2.txt; kept if there)
 #   logs/                                             live logs, read over FTP while the game runs
 #   game/disc/PS3_GAME                                the game folder (NPUA80638: PARAM.SFO, USRDIR, ...; ~15 GB)
 #   game/dev_hdd0/game/NPUA80638                      the 01.03 update (work/psn-update/NPUA80638)
@@ -40,7 +40,7 @@ fail() { echo "== FAILED: $*"; exit 1; }
 mkdir -p "$D/logs"
 cp -f "$O/Infamous2Recomp.nro" "$O/Infamous2Recomp-quiet.nro" "$D/"
 cp -f "$R/eboot/EBOOT_upd104.elf" "$D/EBOOT.elf"
-[ -f "$D/env.txt" ] || cp "$R/switch/env.txt.example" "$D/env.txt"
+[ -f "$D/env.txt" ] || cat "$R/switch/env.txt.example" "$R/switch2/env-switch2.txt" > "$D/env.txt"
 rm -f "$D/logs/cmd.txt"
 P="$R/switch2/probe/inf2probe.nro"; [ -f "$P" ] || P="$R/../sdcard/switch/inf2probe/inf2probe.nro"
 if [ -f "$P" ]; then mkdir -p "$ROOT/switch/inf2probe/logs"; cp -f "$P" "$ROOT/switch/inf2probe/"; echo "== probe: $ROOT/switch/inf2probe"; fi

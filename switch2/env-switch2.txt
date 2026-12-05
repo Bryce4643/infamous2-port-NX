@@ -1,0 +1,12 @@
+
+# ---- Switch 2 (kaiHEN) additions: appended to the Switch settings by switch2/scripts/sdcard.sh ----
+# The CPU clock the port asks for (hz2_clocks.c): 1702 = boost (measured ~1686 MHz real); 0 = leave it alone.
+# Do not raise the GPU or memory clock in handheld: the firmware then halves the CPU.
+#HZ2_CPU_MHZ=1702
+
+# Decals read their G-buffer targets in place (input attachments) instead of three full-screen copies before each
+# decal draw. Measured in New Marais, handheld: GPU 65 -> 38 ms a frame, 15 -> 25 fps.
+PS3RECOMP_ENG_FBFETCH=1
+
+# GPU time per pass, printed every 5 s as [gpu-prof] lines (a little overhead; testing only).
+#PS3RECOMP_VK_GPU_PROF=1

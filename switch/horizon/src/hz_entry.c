@@ -133,36 +133,45 @@ static void hz_game_step_patch(void)
  * step N allows and can still go lower. Static analysis (draw-distance agent, 2026-11-16): f0 scales the
  * job 210 LOD radii (400..15000 cm), f3 is job 210's screen-size cull. Written once, only while the
  * table still holds the disc's bytes; the game never writes it. The step in use is logged when it changes.
- * Unset or 0: the game's table. */
+ * Unset or 0: the game's table. Live (Switch 2 testing): the disc's table is kept once seen, and HZ_DETAIL_STEP is
+ * read again about once a second, so cmd.txt can change it while the game runs (0 puts the disc's table back). */
 static void hz_detail_patch(void)
 {
-    static int state, step;
+    static int saved, applied, checks;
+    static uint8_t disc[21 * 20];
     static uint32_t last_idx = 0xFFFFFFFFu;
     enum { TAB = 0x009D7224u, IDX = 0x00A6E8C0u, ENT = 20 };
     static const uint8_t orig0[ENT] = { 0x3F, 0x80, 0, 0, 0, 0, 0, 3, 0x49, 0x74, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     static const uint8_t orig20[ENT] = { 0x3D, 0xCC, 0xCC, 0xCD, 0, 0, 0, 0, 0x43, 0xFA, 0, 0, 0x3E, 0x4C, 0xCC, 0xCD, 0, 0, 0x03, 0xE0 };
     if (!vm_base) return;
-    if (state == 0) {
-        const char *e = getenv("HZ_DETAIL_STEP");
-        step = e ? atoi(e) : 0;
-        state = step >= 1 && step <= 20 ? 1 : 2;
-    }
-    if (state == 1) {
-        uint8_t *t = vm_base + TAB;
+    uint8_t *t = vm_base + TAB;
+    if (!saved) {
         if (memcmp(t, orig0, ENT) || memcmp(t + 20 * ENT, orig20, ENT)) return;   /* not loaded yet, or another EBOOT */
-        for (int i = 0; i < step; ++i) memcpy(t + i * ENT, t + step * ENT, ENT);
-        {
+        memcpy(disc, t, sizeof disc);
+        saved = 1;
+        checks = 0;
+    }
+    if (checks++ % 20 == 0) {
+        const char *e = getenv("HZ_DETAIL_STEP");
+        int step = e ? atoi(e) : 0;
+        if (step < 0 || step > 20) step = 0;
+        if (step != applied) {
+            memcpy(t, disc, sizeof disc);
+            for (int i = 0; i < step; ++i) memcpy(t + i * ENT, disc + step * ENT, ENT);
             float f0, f2, f3; uint32_t w1;
-            const uint8_t *s = t + step * ENT;
+            const uint8_t *s = disc + step * ENT;
             uint32_t b0 = (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3];
             uint32_t b2 = (uint32_t)s[8] << 24 | (uint32_t)s[9] << 16 | (uint32_t)s[10] << 8 | s[11];
             uint32_t b3 = (uint32_t)s[12] << 24 | (uint32_t)s[13] << 16 | (uint32_t)s[14] << 8 | s[15];
             w1 = (uint32_t)s[4] << 24 | (uint32_t)s[5] << 16 | (uint32_t)s[6] << 8 | s[7];
             memcpy(&f0, &b0, 4); memcpy(&f2, &b2, 4); memcpy(&f3, &b3, 4);
-            fprintf(stderr, "[hz] detail floor: steps 0..%d now step %d (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
-                    step - 1, step, f0, w1, f2, f3);
+            if (step)
+                fprintf(stderr, "[hz] detail floor: steps 0..%d now step %d (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
+                        step - 1, step, f0, w1, f2, f3);
+            else
+                fprintf(stderr, "[hz] detail floor off: the disc's table (HZ_DETAIL_STEP)\n");
+            applied = step;
         }
-        state = 2;
     }
     {
         const uint8_t *p = vm_base + IDX;
