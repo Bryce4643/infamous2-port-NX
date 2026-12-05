@@ -17,3 +17,20 @@ HZ_DETAIL_STEP=3
 
 # Cores new game threads start on (hz_tls.c). 0 = the default: all six on Switch 2. 7 = cores 0-2 only (Switch 1).
 #HZ_PREFERRED_CORES=0
+
+# ---- The settings the Switch 2 build was tuned and measured with (handheld, December 2026). All of them can be
+# changed in the game: hold L+R+ZL+ZR for the settings menu, which can also save them back into this file. ----
+# Edge Geometry triangle culling on the SPU threads, as the PS3 does: busy city 28.5 -> 30 fps.
+PS3RECOMP_MESH_TRIM=1
+# Sun-shadow cascades as a ceiling (1 = one cascade): busy city +0.8 fps, looked fine. -1 or unset = the game's own.
+HZ_DETAIL_SHADOWS=1
+# The main thread waits on SPU job completion instead of 200 us sleep polls (only timing changes).
+PS3_MAIN_JOBWAIT=1
+# Cached geometry: sampled hash once settled, full hash every ~8 frames (0 = full hash every draw).
+PS3RECOMP_ENG_GEOM_SPARSE=8
+# Edge smoothing: off | fxaa | smaa.
+PS3RECOMP_AA=fxaa
+# vsync (the only present mode the Switch 2 driver offers).
+PS3RECOMP_VK_PRESENT=fifo
+# Frame generation (only in a build made with switch2/build.sh lsfg and your own Lossless.dll): 0 = off.
+PS3RECOMP_LSFG=0

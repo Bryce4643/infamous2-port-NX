@@ -13,6 +13,12 @@ No emulator on the console.
 
 </div>
 
+> ### 🆕 Nintendo Switch 2 (kaiHEN)
+> This branch (`switch2`) adds a **Switch 2** build: a homebrew NRO for kaiHEN with an in-game settings menu
+> (hold L+R+ZL+ZR), 23-30 base fps in handheld mode (busy city to quiet streets), and optional profile-guided optimisation.
+> **[Switch 2 build and setup instructions](switch2/README.md)**. Everything below describes the Switch 1 build and
+> the upstream PC port.
+
 This is the **Nintendo Switch fork** of [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port),
 the native PC port of inFAMOUS 2. It adds a Switch target (`switch/`) next to the PC builds: a Horizon layer under
 the port's engine, a build for aarch64 with devkitA64 and libnx, and rendering through Vulkan on Mesa's NVK driver.

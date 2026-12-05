@@ -20,7 +20,7 @@ R="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
 ROOT="$1"; shift
 command -v cygpath >/dev/null && ROOT="$(cygpath -u "$ROOT/")" && ROOT="${ROOT%/}"   # Git Bash: F: or F:\ -> /f
 game="$R/../inFamous 2 Extracted/NPUA80638"
-rpcs3="E:/Emulation/PS3/RPCS3"
+rpcs3="${RPCS3:-}"
 only=0
 while [ $# -gt 0 ]; do
     case "$1" in
