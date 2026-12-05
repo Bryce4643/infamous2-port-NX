@@ -12,6 +12,8 @@
  *   clock    cntpct_el0 and clock_gettime
  *   cores    one pinned thread per allowed core, relative speed
  *   vulkan   OunceVK device, memory heaps, and whether device memory comes out of the malloc heap
+ *   fault    (off) resumable write faults on read-only guest pages (hz2_fault.c): never delivered under
+ *            kaiHEN, the process just ends
  * Then it clears the screen each frame (green: all checks passed, red: something failed) until +
  * is pressed or "exit" is written to cmd.txt.
  */
@@ -29,6 +31,7 @@
 #define VK_USE_PLATFORM_VI_NN 1
 #include <vulkan/vulkan.h>
 
+#include "hz2_fault.h"
 #include "hz2_heap.h"
 #include "hz2_live.h"
 
@@ -298,6 +301,121 @@ typedef struct {
     VkFence done;
 } Gfx;
 
+/* ---- fault: resumable write faults on read-only guest pages (hz2_fault.c) ---- */
+static void probe_fault(void);
+/* A fault the fast path did not take: say what it was, in the log, then wait for HOME. */
+alignas(16) u8 __nx_exception_stack[0x8000];
+u64 __nx_exception_stack_size = sizeof __nx_exception_stack;
+void __libnx_exception_handler(ThreadExceptionDump *ctx)
+{
+    hz2_log("*** FAULT type 0x%x pc %016lx lr %016lx far %016lx esr %08x | fast path entered %llu times, last esr %08llx far %016llx, taken %llu",
+            ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->lr.x, (unsigned long)ctx->far.x, (unsigned)ctx->esr,
+            (unsigned long long)hz2_fault_seen, (unsigned long long)hz2_fault_last_esr, (unsigned long long)hz2_fault_last_far,
+            (unsigned long long)hz2_fault_taken);
+    hz2_log("    code base ref %016lx (probe_fault %016lx)", (unsigned long)(uintptr_t)&__libnx_exception_handler, (unsigned long)(uintptr_t)&probe_fault);
+    hz2_live_flush_now();
+    for (;;) svcSleepThread(1000000000ull);
+}
+
+enum { FT_PAGES = 64, FT_THREADS = 4, FT_PER_THREAD = 500 };
+static uintptr_t s_ft_lo, s_ft_hi;
+static volatile uint64_t s_ft_faults, s_ft_bad;
+static int ft_handler(uint64_t address)
+{
+    if (address < s_ft_lo || address >= s_ft_hi) return 0;
+    if (R_FAILED(svcSetMemoryPermission((void *)(uintptr_t)(address & ~0xFFFull), 0x1000, Perm_Rw))) {
+        __atomic_fetch_add(&s_ft_bad, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_fetch_add(&s_ft_faults, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+static void ft_thread(void *arg)
+{
+    const int k = (int)(intptr_t)arg;
+    volatile uint32_t *page = (volatile uint32_t *)(s_ft_lo + (size_t)(8 + k) * 0x1000);
+    for (int i = 0; i < FT_PER_THREAD; ++i) {
+        if (R_FAILED(svcSetMemoryPermission((void *)page, 0x1000, Perm_R))) { __atomic_fetch_add(&s_ft_bad, 1, __ATOMIC_RELAXED); return; }
+        page[i & 1023] = (uint32_t)(i * 3 + k);
+        if (page[i & 1023] != (uint32_t)(i * 3 + k)) __atomic_fetch_add(&s_ft_bad, 1, __ATOMIC_RELAXED);
+    }
+}
+static void ft_trace(int stage, uint64_t a, uint64_t b, uint64_t c)
+{
+    if (stage == 0) hz2_log("fault trace: exception entry with NO context pointer: type %llx kernel sp %016llx",
+                            (unsigned long long)a, (unsigned long long)b);
+    else if (stage == 1) hz2_log("fault trace: fast path entered: esr %08llx far %016llx kernel sp %016llx",
+                            (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+    else hz2_log("fault trace: page made writable, resuming at pc %016llx sp %016llx (context at %016llx)",
+                 (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+    hz2_live_flush_now();
+}
+static void probe_fault(void)
+{
+    hz2_fault_trace = ft_trace;
+    phase("fault");
+    if (!hz2_guest_base || hz2_guest_span < 0x10000000ull + FT_PAGES * 0x1000ull) { check(0, "fault", "no guest window"); return; }
+    uint8_t *const region = (uint8_t *)(hz2_guest_base + 0x0F000000u);
+    s_ft_lo = (uintptr_t)region; s_ft_hi = s_ft_lo + FT_PAGES * 0x1000ull;
+    memset(region, 0, FT_PAGES * 0x1000);
+    hz2_fault_set_handler(ft_handler);
+
+    Result r = svcSetMemoryPermission(region, 0x1000, Perm_R);
+    check(R_SUCCEEDED(r), "fault", "svcSetMemoryPermission(guest page, read-only): result 0x%x", r);
+    hz2_live_flush_now();
+    if (R_FAILED(r)) { hz2_fault_set_handler(NULL); return; }
+    hz2_log("fault: writing to the read-only page now (no PROBE RESULT line after this = no resumable faults)");
+    hz2_live_flush_now();   /* the log line reaches the card first */
+    ((volatile uint8_t *)region)[5] = 0x5A;
+    hz2_fault_trace = NULL;
+    check(region[5] == 0x5A && s_ft_faults == 1, "fault", "write to a read-only guest page faulted once and resumed (value %#x, faults %llu)",
+          region[5], (unsigned long long)s_ft_faults);
+
+    /* cost: protect + unprotect alone, then protect + faulting write */
+    const int n = 2000;
+    uint64_t t0 = armGetSystemTick();
+    for (int i = 0; i < n; ++i) {
+        void *page = region + (size_t)(1 + (i & 3)) * 0x1000;
+        svcSetMemoryPermission(page, 0x1000, Perm_R);
+        svcSetMemoryPermission(page, 0x1000, Perm_Rw);
+    }
+    const double perm_us = (double)armTicksToNs(armGetSystemTick() - t0) / 1000.0 / (2.0 * n);
+    const uint64_t f0 = s_ft_faults;
+    t0 = armGetSystemTick();
+    for (int i = 0; i < n; ++i) {
+        volatile uint32_t *page = (volatile uint32_t *)(region + (size_t)(1 + (i & 3)) * 0x1000);
+        svcSetMemoryPermission((void *)page, 0x1000, Perm_R);
+        page[i & 1023] = (uint32_t)i;
+    }
+    const double fault_us = (double)armTicksToNs(armGetSystemTick() - t0) / 1000.0 / n - perm_us;
+    check(s_ft_faults - f0 == (uint64_t)n && s_ft_bad == 0, "fault", "%d faults: %.2f us per permission call, %.2f us per fault (handler included)",
+          (int)(s_ft_faults - f0), perm_us, fault_us);
+
+    /* an atomic read-modify-write (LSE or exclusive pair) on a read-only page */
+    volatile uint32_t *word = (volatile uint32_t *)(region + 5 * 0x1000);
+    *word = 7;
+    svcSetMemoryPermission((void *)word, 0x1000, Perm_R);
+    const uint32_t before = __atomic_fetch_add(word, 5u, __ATOMIC_SEQ_CST);
+    check(before == 7 && *word == 12, "fault", "atomic add on a read-only page: %u -> %u", before, *word);
+
+    /* several threads faulting at once (the kernel takes one user exception at a time) */
+    Thread threads[FT_THREADS];
+    int started = 0;
+    const uint64_t f1 = s_ft_faults;
+    t0 = armGetSystemTick();
+    for (int k = 0; k < FT_THREADS; ++k)
+        if (R_SUCCEEDED(threadCreate(&threads[started], ft_thread, (void *)(intptr_t)k, NULL, 0x10000, 0x2C, k % 4)) &&
+            R_SUCCEEDED(threadStart(&threads[started]))) ++started;
+    for (int k = 0; k < started; ++k) { threadWaitForExit(&threads[k]); threadClose(&threads[k]); }
+    const unsigned ms = (unsigned)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+    check(started == FT_THREADS && s_ft_faults - f1 == (uint64_t)FT_THREADS * FT_PER_THREAD && s_ft_bad == 0, "fault",
+          "%d threads x %d faults at once: %llu taken, %llu errors, %u ms", started, FT_PER_THREAD,
+          (unsigned long long)(s_ft_faults - f1), (unsigned long long)s_ft_bad, ms);
+
+    for (int i = 0; i < FT_PAGES; ++i) svcSetMemoryPermission(region + (size_t)i * 0x1000, 0x1000, Perm_Rw);
+    hz2_fault_set_handler(NULL);
+}
+
 static int vk_ok(VkResult r, const char *what)
 {
     if (r == VK_SUCCESS) return 1;
@@ -457,6 +575,9 @@ int main(int argc, char **argv)
     probe_fpcr();
     probe_clock();
     probe_cores();
+    /* probe_fault(); -- off: a write to a read-only page ends the process before any handler runs (user
+     * exceptions are not delivered to an NRO under kaiHEN on Switch 2; four runs, 2026-12-05) */
+    (void)probe_fault;
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;

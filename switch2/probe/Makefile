@@ -66,7 +66,7 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*
 ifneq ($(HZ2_LIB),)
 LDFLAGS	+=	-L$(HZ2_LIB)
 endif
-LDFLAGS	+=	-Wl,--wrap=_mallocInitialize
+LDFLAGS	+=	-Wl,--wrap=_mallocInitialize -Wl,--wrap=__libnx_exception_entry
 
 LIBS	:= -lvulkan -lnx
 
