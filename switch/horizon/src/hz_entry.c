@@ -212,13 +212,85 @@ static void flush_logs(void)
     for (int i = 0; i < LOG_COUNT; ++i) hz_log_flush(s_logs[i]);
 }
 
+#ifdef __SWITCH2__
+/* Live testing over FTP (Switch 2): logs/status.txt each second, and logs/cmd.txt, a file written over FTP:
+ * one line per command, "KEY=VALUE" sets an environment setting (read by whatever asks for it from then on),
+ * "mark=TEXT" puts a marker line in stderr.log. The file is deleted once read; each line is acknowledged. */
+#include <switch2/memory/heap.h>
+#include "hz2_heap.h"
+static void live_status(void)
+{
+    char text[1024];
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const int n = snprintf(text, sizeof text,
+        "version=%s
+t_ms=%llu
+log_bytes=%llu
+process_used_mib=%llu
+process_total_mib=%llu
+heap_free_mib=%llu
+"
+        "guest_base=0x%llx
+guest_mib=%llu
+stderr_dropped=%llu
+stderr_errors=%llu
+",
+        HZ_VERSION, (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ull),
+        (unsigned long long)s_log_bytes, (unsigned long long)(used >> 20), (unsigned long long)(total >> 20),
+        (unsigned long long)(heapGetFreeSize() >> 20), (unsigned long long)hz2_guest_base,
+        (unsigned long long)(hz2_guest_span >> 20), (unsigned long long)hz_log_dropped(s_logs[LOG_ERR]),
+        (unsigned long long)hz_log_errors(s_logs[LOG_ERR]));
+    int fd = open(HZ_APP "/logs/status.txt", O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    if (fd >= 0) { write(fd, text, (size_t)n); close(fd); }
+}
+static void live_commands(void)
+{
+    char text[4096];
+    int fd = open(HZ_APP "/logs/cmd.txt", O_RDONLY);
+    if (fd < 0) return;
+    const ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    remove(HZ_APP "/logs/cmd.txt");
+    if (n <= 0) return;
+    text[n] = 0;
+    for (char *line = strtok(text, "
+"); line; line = strtok(NULL, "
+")) {
+        while (*line == ' ' || *line == '	') ++line;
+        if (!*line || *line == '#') continue;
+        char *eq = strchr(line, '=');
+        if (eq && !strncmp(line, "mark=", 5)) { fprintf(stderr, "[mark] %s
+", eq + 1); continue; }
+        if (eq) { *eq = 0; setenv(line, eq + 1, 1); fprintf(stderr, "[cmd] %s=%s set
+", line, eq + 1); continue; }
+        fprintf(stderr, "[cmd] %s: not understood (KEY=VALUE or mark=TEXT)
+", line);
+    }
+    fflush(stderr);
+}
+#endif
+
 static void log_writer(void *unused)
 {
     (void)unused;
+#ifdef __SWITCH2__
+    remove(HZ_APP "/logs/cmd.txt");   /* a stale command must not run at start */
+    const u64 interval = 1000000000ull;
+#else
+    const u64 interval = 2000000000ull;
+#endif
     for (;;) {
-        Result rc = waitSingle(waiterForUEvent(&s_stop_writer), 2000000000ull);
+        Result rc = waitSingle(waiterForUEvent(&s_stop_writer), interval);
         if (R_SUCCEEDED(rc)) break;
+#ifdef __SWITCH2__
+        live_commands();
+#endif
         flush_logs();
+#ifdef __SWITCH2__
+        live_status();
+#endif
     }
 }
 
@@ -251,12 +323,19 @@ static void start_log_writer(void)
 static int open_log_sink(int channel, const char *path)
 {
     if (s_quiet || !path || !*path) return -1;
+#ifdef __SWITCH2__
+    /* Switch 2: open/append/close per flush, so the files can be read over FTP while the game runs. The
+     * standard streams keep their descriptors (the return value -1): every write goes through stream_write. */
+    s_logs[channel] = hz_log_create_path(path);
+    return -1;
+#else
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0666);
     if (fd >= 0) {
         s_logs[channel] = hz_log_create(fd);
         if (!s_logs[channel]) { close(fd); return -1; }
     }
     return fd;
+#endif
 }
 
 static _ssize_t stream_write(struct _reent *reent, void *cookie, const char *text, _READ_WRITE_BUFSIZE_TYPE length)

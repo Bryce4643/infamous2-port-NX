@@ -40,7 +40,7 @@ LOGS = os.path.join(WORK, "logs")
 ELF_SRC = os.path.join(ROOT, "eboot", "EBOOT_upd104.elf")
 ELF = os.path.join(WORK, "EBOOT.elf")
 IS_WIN = os.name == "nt"   # else Linux: step_compile_linux
-PY = os.path.join(WORK, "venv", "Scripts", "python.exe") if IS_WIN else os.path.join(WORK, "venv", "bin", "python")
+PY = os.environ.get("PORT_PY") or (os.path.join(WORK, "venv", "Scripts", "python.exe") if IS_WIN else os.path.join(WORK, "venv", "bin", "python"))   # PORT_PY: another Python (the Switch 2 build image's)
 DEPS = os.path.join(ROOT, "deps")
 # PORT_SPU_REWRITES: another native SPU rewrite directory (an agent's own copy; holds natives.txt + *.c),
 # PORT_SPU_NATIVES_FILE: another natives.txt. Defaults: natives/spu of the repository (work/rewrites/spu when

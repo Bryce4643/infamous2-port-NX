@@ -1,5 +1,7 @@
 #include "hz_log_batch.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -8,6 +10,7 @@
 
 struct hz_log_sink {
     int fd, needs_sync;
+    char path[256];   /* non-empty: open/append/close per flush (hz_log_create_path) */
     pthread_mutex_t queue, consumer;
     size_t head, used;
     atomic_uint_fast64_t dropped, errors;
@@ -27,6 +30,16 @@ hz_log_sink *hz_log_create(int fd)
     s->fd = fd;
     atomic_init(&s->dropped, 0);
     atomic_init(&s->errors, 0);
+    return s;
+}
+
+hz_log_sink *hz_log_create_path(const char *path)
+{
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    if (fd < 0) return NULL;
+    close(fd);
+    hz_log_sink *s = hz_log_create(-1);
+    if (s) snprintf(s->path, sizeof s->path, "%s", path);
     return s;
 }
 
@@ -64,10 +77,19 @@ void hz_log_flush(hz_log_sink *s)
     /* Keep the snapshot occupied while writing. Producers may fill the free
      * tail, including across wrap, without waiting for the filesystem. */
     size_t saved = 0;
+    int fd = s->fd;
+    if (s->path[0] && remaining) {
+        fd = open(s->path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+        if (fd < 0) {   /* the file is busy (an FTP read?): keep the text for the next flush */
+            atomic_fetch_add_explicit(&s->errors, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&s->consumer);
+            return;
+        }
+    }
     while (remaining) {
         size_t span = HZ_LOG_CAPACITY - head;
         if (span > remaining) span = remaining;
-        ssize_t n = write(s->fd, s->bytes + head, span);
+        ssize_t n = write(fd, s->bytes + head, span);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             atomic_fetch_add_explicit(&s->errors, 1, memory_order_relaxed);
@@ -83,6 +105,10 @@ void hz_log_flush(hz_log_sink *s)
         s->used -= saved;
         pthread_mutex_unlock(&s->queue);
         s->needs_sync = 1;
+    }
+    if (s->path[0]) {   /* close() commits the data: nothing to sync */
+        if (fd >= 0) close(fd);
+        s->needs_sync = 0;
     }
     if (s->needs_sync) {
         int rc;

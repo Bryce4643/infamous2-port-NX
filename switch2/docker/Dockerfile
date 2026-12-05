@@ -23,6 +23,12 @@ RUN wget -q -O /tmp/llvm.tar.xz \
     mv /opt/${LLVM_TOP} /opt/llvm && rm /tmp/llvm.tar.xz && \
     (/opt/llvm/bin/ld.lld --version || true) && /opt/llvm/bin/clang --version | head -1
 
+# The lifter's Python packages (engine/requirements.txt), in their own environment.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir -q "pycryptodome>=3.19" "capstone>=5.0" "construct>=2.10" \
+        "tabulate>=0.9" "tqdm>=4.65"
+
 ENV DEVKITPRO=/opt/devkitpro \
     PORT_LLVM=/opt/llvm \
     PATH="/opt/devkitpro/devkitA64/bin:/opt/devkitpro/tools/bin:/opt/llvm/bin:${PATH}"
