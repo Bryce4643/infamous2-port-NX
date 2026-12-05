@@ -225,18 +225,8 @@ static void live_status(void)
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     const int n = snprintf(text, sizeof text,
-        "version=%s
-t_ms=%llu
-log_bytes=%llu
-process_used_mib=%llu
-process_total_mib=%llu
-heap_free_mib=%llu
-"
-        "guest_base=0x%llx
-guest_mib=%llu
-stderr_dropped=%llu
-stderr_errors=%llu
-",
+        "version=%s\nt_ms=%llu\nlog_bytes=%llu\nprocess_used_mib=%llu\nprocess_total_mib=%llu\nheap_free_mib=%llu\n"
+        "guest_base=0x%llx\nguest_mib=%llu\nstderr_dropped=%llu\nstderr_errors=%llu\n",
         HZ_VERSION, (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ull),
         (unsigned long long)s_log_bytes, (unsigned long long)(used >> 20), (unsigned long long)(total >> 20),
         (unsigned long long)(heapGetFreeSize() >> 20), (unsigned long long)hz2_guest_base,
@@ -255,18 +245,13 @@ static void live_commands(void)
     remove(HZ_APP "/logs/cmd.txt");
     if (n <= 0) return;
     text[n] = 0;
-    for (char *line = strtok(text, "
-"); line; line = strtok(NULL, "
-")) {
-        while (*line == ' ' || *line == '	') ++line;
+    for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        while (*line == ' ' || *line == '\t') ++line;
         if (!*line || *line == '#') continue;
         char *eq = strchr(line, '=');
-        if (eq && !strncmp(line, "mark=", 5)) { fprintf(stderr, "[mark] %s
-", eq + 1); continue; }
-        if (eq) { *eq = 0; setenv(line, eq + 1, 1); fprintf(stderr, "[cmd] %s=%s set
-", line, eq + 1); continue; }
-        fprintf(stderr, "[cmd] %s: not understood (KEY=VALUE or mark=TEXT)
-", line);
+        if (eq && !strncmp(line, "mark=", 5)) { fprintf(stderr, "[mark] %s\n", eq + 1); continue; }
+        if (eq) { *eq = 0; setenv(line, eq + 1, 1); fprintf(stderr, "[cmd] %s=%s set\n", line, eq + 1); continue; }
+        fprintf(stderr, "[cmd] %s: not understood (KEY=VALUE or mark=TEXT)\n", line);
     }
     fflush(stderr);
 }

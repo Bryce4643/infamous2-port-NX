@@ -36,7 +36,10 @@ if [ ! -f "$VK" ] || [ $DKP/portlibs/switch2/lib/libouncevk.a -nt "$VK" ]; then
     $DKP/devkitA64/bin/aarch64-none-elf-objcopy --weaken-symbol=posix_memalign \
         $DKP/portlibs/switch2/lib/libouncevk.a "$VK" || { echo "== FAILED: weakening libouncevk.a"; exit 1; }
 fi
-python3 -I "$S2/scripts/switch2_link.py" "$B" $objs "$@" "$VK" -ldrm_nouveau -lstdc++ -lexpat -lzstd -lz \
+# devkitPro's Switch SDL2 (2.28.5, a Switch 1 portlib that libounce runs unchanged) serves the SDL calls the Horizon
+# layer does not replace (game controllers, timers, cursors); its EGL dependency resolves to OunceVK's GL
+# (portlibs/switch2 is searched first).
+python3 -I "$S2/scripts/switch2_link.py" "$B" $objs "$@" -lSDL2 -lEGL -lglapi "$VK" -ldrm_nouveau -lstdc++ -lexpat -lzstd -lz \
     -Wl,--wrap=main -Wl,--wrap=threadCreate -Wl,--wrap=pthread_attr_setstacksize -Wl,--wrap=getenv \
     -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach -Wl,--wrap=pthread_exit -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=rename -Wl,--wrap=nwindowQueueBuffer \
     -Wl,--wrap=SDL_OpenAudioDevice -Wl,--wrap=SDL_PauseAudioDevice -Wl,--wrap=SDL_CloseAudioDevice \
