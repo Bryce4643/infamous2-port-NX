@@ -62,6 +62,11 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+# hz2_heap.c's second malloc arena: libounce with mi_manage_os_memory global (switch2/scripts/libounce_hz.sh)
+ifneq ($(HZ2_LIB),)
+LDFLAGS	+=	-L$(HZ2_LIB)
+endif
+LDFLAGS	+=	-Wl,--wrap=_mallocInitialize
 
 LIBS	:= -lvulkan -lnx
 
@@ -87,7 +92,8 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+# hz2_mman.c is the port's mmap layer (it needs switch/horizon/include): not the probe's
+CFILES		:=	$(filter-out hz2_mman.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))

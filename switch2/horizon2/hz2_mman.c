@@ -98,10 +98,11 @@ static void *give_window(size_t len)
         if (r.length && (uint64_t)r.guest + r.length > hz2_guest_span) ++hz_mman_precommit_failed;
     }
     fprintf(stderr, "[hz2-memory] guest window 0x%010llx, %llu MiB backed (zeroed in %u ms); asked for %zu MiB; "
-            "malloc %llu MiB, spare %llu MiB\n", (unsigned long long)hz2_guest_base,
+            "malloc %llu MiB, spare %llu MiB (%llu MiB of it a malloc arena)\n", (unsigned long long)hz2_guest_base,
             (unsigned long long)(hz2_guest_span >> 20), ms, len >> 20,
             (unsigned long long)((hz2_malloc_end - hz2_malloc_start) >> 20),
-            (unsigned long long)((hz2_spare_end - hz2_spare_start) >> 20));
+            (unsigned long long)((hz2_spare_end - hz2_spare_start) >> 20),
+            (unsigned long long)(hz2_spare_arena_bytes >> 20));
     return (void *)hz2_guest_base;
 }
 

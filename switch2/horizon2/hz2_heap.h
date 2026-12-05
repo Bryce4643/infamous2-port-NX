@@ -5,8 +5,8 @@
  * process gets is its heap, committed up front. The engine needs the guest window on a 4 GiB
  * boundary (GUEST_EA truncates host pointers to 32 bits), so __libnx_initheap is replaced: the
  * lowest 4 GiB-aligned span of HZ2 guest bytes inside the heap becomes the guest window, the
- * larger of the two pieces around it goes to malloc (libounce's mimalloc), and the smaller one is
- * kept as a spare pool (hz2_spare_*) for big fixed host buffers.
+ * larger of the two pieces around it goes to malloc (libounce's mimalloc), and the smaller one
+ * (hz2_spare_*) joins it as a second mimalloc arena once malloc is set up (hz2_spare_arena_bytes).
  */
 #pragma once
 #include <stdint.h>
@@ -26,6 +26,7 @@ extern uint64_t  hz2_guest_span;                   /* bytes backed from hz2_gues
 extern uintptr_t hz2_malloc_start, hz2_malloc_end; /* the piece given to malloc */
 extern uintptr_t hz2_spare_start, hz2_spare_end;   /* the other piece (may be empty) */
 extern int       hz2_heap_from_loader;             /* 1: the loader's heap override, 0: svcSetHeapSize */
+extern uint64_t  hz2_spare_arena_bytes;            /* bytes of the spare piece mimalloc took as an arena */
 
 /* Zero the guest window once (the loader's heap may hold an earlier program's data). Returns the
  * milliseconds it took. */

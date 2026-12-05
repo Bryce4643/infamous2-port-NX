@@ -1,6 +1,7 @@
 /* Switch 2 (kaiHEN) heap layout: see hz2_heap.h. */
 #include "hz2_heap.h"
 #include <switch.h>
+#include <stdbool.h>
 #include <string.h>
 #include <time.h>
 
@@ -14,6 +15,7 @@ uint64_t  hz2_guest_span;
 uintptr_t hz2_malloc_start, hz2_malloc_end;
 uintptr_t hz2_spare_start, hz2_spare_end;
 int       hz2_heap_from_loader;
+uint64_t  hz2_spare_arena_bytes;
 
 extern size_t __nx_heap_size;
 
@@ -75,6 +77,22 @@ void __libnx_initheap(void)
     }
     fake_heap_start = (char *)hz2_malloc_start;
     fake_heap_end = (char *)hz2_malloc_end;
+}
+
+/* libounce's _mallocInitialize (nx/source/switch2/malloc/malloc.c) turns [fake_heap_start, fake_heap_end), the
+ * larger piece beside the guest window, into heap pages and one mimalloc arena. The other piece would sit unused
+ * (2.4 GiB in full-memory mode), so it becomes a second arena with the flags libounce gives its own (committed,
+ * pinned: never decommitted; not known zero). mimalloc never releases an arena, which is what a fixed heap wants.
+ * mi_manage_os_memory is local to libounce.a's malloc.o: the link uses a copy of libounce.a with it made global
+ * (switch2/scripts/libounce_hz.sh), and -Wl,--wrap=_mallocInitialize brings this in (init_malloc.o calls it). */
+extern bool mi_manage_os_memory(void *start, size_t size, bool is_committed, bool is_pinned, bool is_zero, int numa_node);
+extern void __real__mallocInitialize(void);
+void __wrap__mallocInitialize(void)
+{
+    __real__mallocInitialize();
+    const uintptr_t s = (hz2_spare_start + 0xFFFF) & ~(uintptr_t)0xFFFF, e = hz2_spare_end & ~(uintptr_t)0xFFFF;
+    if (e > s && e - s >= (64ull << 20) && mi_manage_os_memory((void *)s, e - s, true, true, false, -1))
+        hz2_spare_arena_bytes = e - s;
 }
 
 uint32_t hz2_guest_zero(void)

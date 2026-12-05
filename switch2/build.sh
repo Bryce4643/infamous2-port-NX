@@ -15,6 +15,7 @@
 #   lift     the game translated for Switch 2 -> volume inf2-port-switch2            (15-60 min)
 #   compile  every object for aarch64 -> volume inf2-build-switch2                   (long)
 #   link     the Horizon layer + the port -> work/out-switch2/*.nro                  (minutes)
+#   probe    the hardware probe -> switch2/probe/inf2probe.nro                    (seconds)
 #   shell    a shell in the build image with the same mounts
 # JOBS (default 3) sets the compile job count: each lifted PPU unit takes several GB of RAM to compile.
 set -eu
@@ -35,9 +36,9 @@ run() {   # run <script> [args...]
 }
 step="${1:-all}"
 case "$step" in
-deps|glslang|lift|compile|link) run bash "/src/switch2/scripts/$step.sh" "${@:2}" ;;
+deps|glslang|lift|compile|link|probe) run bash "/src/switch2/scripts/$step.sh" "${@:2}" ;;
 shell) run bash ;;
 all)
     for s in deps glslang lift compile link; do run bash "/src/switch2/scripts/$s.sh"; done ;;
-*) sed -n '2,22p' "$0"; exit 2 ;;
+*) sed -n '2,23p' "$0"; exit 2 ;;
 esac

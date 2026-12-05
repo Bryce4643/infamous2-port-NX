@@ -135,6 +135,8 @@ static void probe_guest(void)
     hz2_log("  malloc gets 0x%010" PRIxPTR "..0x%010" PRIxPTR " (%llu MiB); spare 0x%010" PRIxPTR "..0x%010" PRIxPTR " (%llu MiB)",
             hz2_malloc_start, hz2_malloc_end, MiB(hz2_malloc_end - hz2_malloc_start),
             hz2_spare_start, hz2_spare_end, MiB(hz2_spare_end - hz2_spare_start));
+    check(hz2_spare_end == hz2_spare_start || hz2_spare_arena_bytes > 0, "malloc",
+          "spare piece as a second malloc arena: %llu MiB", MiB(hz2_spare_arena_bytes));
     hz2_live_flush_now();
     const uint32_t ms = hz2_guest_zero();
     check(1, "guest", "zeroed %llu MiB in %u ms", MiB(hz2_guest_span), ms);
@@ -201,7 +203,10 @@ static void probe_mapmem(void)
 
 /* ---- CPU ------------------------------------------------------------------------------------- */
 static inline uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
-static inline void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
+static inline void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0\n\tisb" : : "r"(v) : "memory"); }
+/* The arithmetic in asm, so the compiler can neither fold it nor move it across the fpcr write. */
+static inline float fdiv_now(float a, float b) { float r; __asm__ volatile("fdiv %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b) : "memory"); return r; }
+static inline float fmul_now(float a, float b) { float r; __asm__ volatile("fmul %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b) : "memory"); return r; }
 static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
 static void probe_fpcr(void)
@@ -209,10 +214,10 @@ static void probe_fpcr(void)
     phase("fpcr");
     volatile float one = 1.0f, three = 3.0f, tiny = 1e-38f, scale = 1e-3f;
     const uint64_t saved = fpcr_get();
-    const float rn = one / three;
+    const float rn = fdiv_now(one, three);
     fpcr_set((saved & ~(3ull << 22)) | (3ull << 22) | (1ull << 24));   /* RMode = RZ, FZ = 1 */
-    const float rz = one / three;
-    const float flushed = tiny * scale;
+    const float rz = fdiv_now(one, three);
+    const float flushed = fmul_now(tiny, scale);
     const uint64_t during = fpcr_get();
     fpcr_set(saved);
     check(fbits(rn) == 0x3EAAAAABu && fbits(rz) == 0x3EAAAAAAu && flushed == 0.0f, "fpcr",
