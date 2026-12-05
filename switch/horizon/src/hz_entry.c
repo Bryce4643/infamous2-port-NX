@@ -218,6 +218,7 @@ static void flush_logs(void)
  * "mark=TEXT" puts a marker line in stderr.log. The file is deleted once read; each line is acknowledged. */
 #include <switch2/memory/heap.h>
 #include "hz2_heap.h"
+#include "hz2_clocks.h"
 static void live_status(void)
 {
     char text[1024];
@@ -788,6 +789,9 @@ int __wrap_main(int argc, char **argv)
     text_console_refresh();
     fprintf(stderr, "[hz] " HZ_VERSION " process memory %llu MiB, env.txt settings %d\n",
             (unsigned long long)(total_memory >> 20), from_file);
+#ifdef __SWITCH2__
+    hz2_clocks_start();   /* the CPU to HZ2_CPU_MHZ (default 1702) now that env.txt is read */
+#endif
     /* The SPU float forms of this build against the exact ones, on this CPU (hz_spu_selftest.c).
      * A difference means wrong game arithmetic, so the game is not started on one. */
     {
@@ -904,6 +908,9 @@ int __wrap_main(int argc, char **argv)
                 fprintf(stderr, "[hz-clocks] t=%us GPU %u MHz, memory %u MHz (0=unavailable; read-only)\n", seconds,
                         module_clock_mhz(PcvModuleId_GPU, PcvModule_GPU),
                         module_clock_mhz(PcvModuleId_EMC, PcvModule_EMC));
+#ifdef __SWITCH2__
+                hz2_clocks_tick(seconds);
+#endif
             }
             if (keep_tick % 100 == 0)
                 fprintf(stderr, "[hz] t=%us guest %llu MiB, locks queued %llu, stack clamps %llu, audio: %llu buffers played, %llu frames dropped, %llu append failures; threads %llu made, %llu reaped, %llu failed\n",
